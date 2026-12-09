@@ -2,8 +2,14 @@ Software used by the Linux scanner kit
 ======================================
 
 The kit contains only the scripts written for this pilot (setup_scanner.py,
-setup_cache.py, fpolicy_av_linux.py, tests/test_server.py). They are provided as is,
-without warranty, and are not a NetApp-supported product.
+setup_cache.py, fpav_common.py, fpav_engines.py, av_backends/, engines/,
+fpolicy_av_linux.py, tests/). They are provided as is, without warranty, and are not a
+NetApp-supported product. The kit contains no third-party antivirus software:
+  - engines/trendmicro_visionone.py is a template that calls the Trend Vision One File
+    Security SDK. The SDK (PyPI package visionone-filesecurity) is installed from PyPI by
+    setup_scanner.py only when you choose the trendmicro engine and agree; its licence and
+    terms are Trend Micro's.
+  - ICAP and REST engines are your vendor's products, used under their own licences.
 
 The wizards install these packages from the Ubuntu archive of the host's release
 (apt-get, with Ubuntu's security updates). Nothing below is redistributed in the kit.

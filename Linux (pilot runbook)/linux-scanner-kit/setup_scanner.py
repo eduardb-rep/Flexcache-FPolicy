@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""Scanner wizard for the Linux FPolicy AV scanner (version 2).
+"""Scanner wizard for the Linux FPolicy AV scanner (version 4.0).
 
 Turns an Ubuntu 22.04 / 24.04 host (an EC2 instance, for example) into an
 FPolicy antivirus scanner for ONTAP / FSx for NetApp ONTAP:
 
-  ClamAV (clamd)  +  read-only CIFS mounts of each SVM's scan$ share
-                  +  fpolicy_av_linux.py as the systemd service fpolicy-av
+  an antivirus backend  +  read-only CIFS mounts of each SVM's scan$ share
+                        +  fpolicy_av_linux.py as the systemd service fpolicy-av
+
+The antivirus backend is the first question. The backends are modules in
+av_backends/: ClamAV (clamd, installed from the Ubuntu archive, the default),
+or a third-party engine reached over ICAP, a REST API, or a vendor SDK plugin
+(with a Trend Vision One preset).
 
 It runs in four phases and prints everything it does:
   1. preflight checks (OS, EC2 metadata, memory, network)    - changes nothing
@@ -25,6 +30,9 @@ Usage (from the folder that holds fpolicy_av_linux.py):
 Environment for --non-interactive:
   FPAV_SVM_PASSWORD_<VSERVER>  (or FPAV_SVM_PASSWORD for all SVMs)
   FPAV_CACHE_PASSWORD          (only if the shared cache needs a password)
+  FPAV_ENGINE_SECRET           (API key of an http or trendmicro engine)
+In the answers file, "av_backend" selects the antivirus engine (clamav, icap,
+http, plugin, trendmicro; answers files from version 2 have none and get ClamAV).
 
 The ONTAP commands are printed and saved, never applied.
 Lab tool. Not a NetApp-supported antivirus integration.
@@ -32,613 +40,72 @@ Lab tool. Not a NetApp-supported antivirus integration.
 
 import argparse
 import datetime
-import difflib
-import getpass
 import glob
-import ipaddress
 import json
 import os
 import re
-import shlex
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
 import textwrap
-import threading
 import time
-import urllib.request
 
 WIZARD = "setup_scanner"
-WIZARD_VERSION = "2.0"
+WIZARD_VERSION = "4.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
-SERVER_SRC = os.path.join(HERE, "fpolicy_av_linux.py")
+SERVER_NAME = "fpolicy_av_linux.py"
+SERVER_SRC = os.path.join(HERE, SERVER_NAME)
 
 CONF_DIR = "/etc/fpolicy-av"
 CONF = os.path.join(CONF_DIR, "scanner.conf")
 CRED_DIR = os.path.join(CONF_DIR, "creds")
 ANSWERS = os.path.join(CONF_DIR, "wizard-answers.json")
 ONTAP_TXT = os.path.join(CONF_DIR, "ontap-commands.txt")
+ENGINE_NOTES = os.path.join(CONF_DIR, "ENGINE-SETUP.txt")     # third-party engines only
+ENGINE_SECRET = os.path.join(CONF_DIR, "engine.secret")       # API key of an http/SDK engine
 LOG_DIR = "/var/log/fpolicy-av"
 SETUP_LOG_DIR = "/var/log/fpolicy-av-setup"
 OPT_DIR = "/opt/fpolicy-av"
-SERVER_DST = os.path.join(OPT_DIR, "fpolicy_av_linux.py")
+SERVER_DST = os.path.join(OPT_DIR, SERVER_NAME)
+SERVER_MODE = 0o750   # rwx root, r-x group fpolicy-av (the service account), none for others
 SERVICE = "fpolicy-av.service"
 SERVICE_FILE = "/etc/systemd/system/" + SERVICE
 LOGROTATE = "/etc/logrotate.d/fpolicy-av"
 SVC_USER = "fpolicy-av"
 SVC_HOME = "/var/lib/fpolicy-av"
 DEFAULT_MNT_ROOT = "/mnt/fpolicy-av"
+FSTAB = "/etc/fstab"
+MOUNTS_BLOCK = "fpolicy-av scan$ mounts"   # managed block in /etc/fstab
 
-CLAMD_CONF = "/etc/clamav/clamd.conf"
-FRESHCLAM_CONF = "/etc/clamav/freshclam.conf"
-CLAMD_SOCK = "/run/clamav/clamd.ctl"
-CLAMD_DB = "/var/lib/clamav"
-LAB_SIG = os.path.join(CLAMD_DB, "lab_eicar.ndb")
-CLAMD_DROPINS = ["/etc/systemd/system/clamav-daemon.service.d/fpolicy-av.conf",
-                 "/etc/systemd/system/clamav-daemon.socket.d/fpolicy-av.conf"]
-APPARMOR_PROFILE = "/etc/apparmor.d/usr.sbin.clamd"
-APPARMOR_LOCAL = "/etc/apparmor.d/local/usr.sbin.clamd"
 APT_PROXY_CONF = "/etc/apt/apt.conf.d/95fpolicy-av-proxy"
 
-PACKAGES = ["clamav", "clamav-daemon", "clamav-freshclam", "clamdscan", "cifs-utils", "keyutils",
-            "python3-redis", "ca-certificates"]
+# installed with the antivirus backend's own packages
+BASE_PACKAGES = ["cifs-utils", "keyutils", "python3-redis", "ca-certificates"]
+BASE_PACKAGE_NOTES = (("cifs-utils, keyutils", "mount.cifs and its helpers, to mount scan$"),
+                      ("python3-redis", "Redis/Valkey client for the shared cache"),
+                      ("ca-certificates", "HTTPS to the signature CDN"))
 SYNC_LIMIT_MAX_MB = 100
-CLAMAV_CDN = "database.clamav.net"
-EICAR_HEX = ("58354f2150254041505b345c505a58353428505e2937434329377d2445494341522d"
-             "5354414e444152442d414e544956495255532d544553542d46494c452124482b482a")
 
 
-# ======================= BEGIN COMMON (same in setup_scanner.py / setup_cache.py)
-class StepError(Exception):
-    """A step failed: the wizard offers retry, skip or abort."""
-
-
-class Result:
-    def __init__(self, rc, out, timed_out=False):
-        self.rc, self.out, self.timed_out = rc, out, timed_out
-
-    @property
-    def ok(self):
-        return self.rc == 0
-
-
-class UI:
-    """Console + log output, prompts and command runner.
-
-    Everything printed also goes to the install log, with secrets masked.
-    """
-    BOLD, DIM, RED, GREEN, YELLOW, CYAN = "1", "2", "31", "32", "33", "36"
-    RULE = "=" * 78
-    LINE = "-" * 78
-
-    def __init__(self, dry_run=False, interactive=True):
-        self.dry_run = dry_run
-        self.interactive = interactive
-        self.color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
-        self.secrets = []
-        self.log_fh = None
-        self.log_path = None
-        self.pending = []
-        self.backed_up = set()
-        self.run_stamp = time.strftime("%Y%m%d-%H%M%S")
-        self.step_status = "ok"
-
-    # ---- output ----
-    def add_secret(self, value):
-        if value and len(value) >= 3 and value not in self.secrets:
-            self.secrets.append(value)
-
-    def mask(self, text):
-        for s in sorted(self.secrets, key=len, reverse=True):
-            text = text.replace(s, "********")
-        return text
-
-    def _paint(self, code, text):
-        return f"\033[{code}m{text}\033[0m" if (self.color and code) else text
-
-    def _log(self, text):
-        line = f"{time.strftime('%H:%M:%S')} {text}\n"
-        if self.log_fh:
-            self.log_fh.write(line)
-            self.log_fh.flush()
-        else:
-            self.pending.append(line)
-
-    def emit(self, text="", code=None):
-        text = self.mask(str(text))
-        print(self._paint(code, text), flush=True)
-        self._log(text)
-
-    def open_log(self, directory, name):
-        if self.dry_run:
-            directory = tempfile.gettempdir()
-            name = name + "-dryrun"
-        os.makedirs(directory, mode=0o700, exist_ok=True)
-        self.log_path = os.path.join(directory, f"{name}-{self.run_stamp}.log")
-        fd = os.open(self.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        self.log_fh = os.fdopen(fd, "a", encoding="utf-8")
-        for line in self.pending:
-            self.log_fh.write(line)
-        self.pending = []
-        self.log_fh.flush()
-
-    def banner(self, title, subtitle=""):
-        self.emit(self.RULE, self.BOLD)
-        self.emit(f" {title}", self.BOLD)
-        if subtitle:
-            for ln in subtitle.splitlines():
-                self.emit(f" {ln}")
-        self.emit(self.RULE, self.BOLD)
-
-    def phase(self, n, total, title):
-        self.emit("")
-        self.emit(self.RULE, self.BOLD)
-        self.emit(f" PHASE {n} of {total}: {title}", self.BOLD)
-        self.emit(self.RULE, self.BOLD)
-
-    def section(self, title):
-        self.emit("")
-        self.emit(f"--- {title} " + "-" * max(3, 74 - len(title)), self.BOLD)
-
-    def step_header(self, i, n, title, why):
-        self.step_status = "ok"
-        self.emit("")
-        self.emit(self.LINE, self.CYAN)
-        self.emit(f"[{i:>2}/{n}] {title}", self.BOLD)
-        for ln in textwrap.wrap(why, 70):
-            self.emit(f"        {ln}", self.DIM)
-        self.emit(self.LINE, self.CYAN)
-
-    def say(self, msg):
-        self.emit(f"  {msg}")
-
-    def note(self, msg):
-        for i, ln in enumerate(textwrap.wrap(msg, 74) or [""]):
-            self.emit(f"  {'-' if i == 0 else ' '} {ln}", self.DIM)
-
-    def kv(self, key, value):
-        self.emit(f"    {key:<28} {value}")
-
-    def ok(self, msg):
-        self.emit(f"  [ OK ] {msg}" + ("  (dry run)" if self.dry_run else ""), self.GREEN)
-
-    def warn(self, msg):
-        if self.step_status == "ok":
-            self.step_status = "warn"
-        self.emit(f"  [WARN] {msg}", self.YELLOW)
-
-    def fail(self, msg):
-        self.step_status = "fail"
-        self.emit(f"  [FAIL] {msg}", self.RED)
-
-    def skip(self, msg):
-        """Something was skipped; a step function returns "skip" when all of it was."""
-        self.emit(f"  [SKIP] {msg}", self.DIM)
-
-    def block(self, text, prefix="    | ", limit=200):
-        lines = text.splitlines()
-        for ln in lines[:limit]:
-            self.emit(prefix + ln, self.DIM)
-        if len(lines) > limit:
-            self.emit(f"{prefix}... ({len(lines) - limit} more lines)", self.DIM)
-
-    # ---- prompts ----
-    def _input(self, prompt, secret=False):
-        try:
-            return getpass.getpass(prompt) if secret else input(prompt)
-        except EOFError:
-            raise SystemExit("\ninput closed: aborted")
-
-    def ask(self, prompt, default=None, validate=None, help=None, allow_empty=False):
-        if help and self.interactive:
-            for ln in textwrap.wrap(help, 72):
-                self.emit(f"      {ln}", self.DIM)
-        while True:
-            if self.interactive:
-                suffix = f" [{default}]" if default not in (None, "") else ""
-                val = self._input(f"  ? {prompt}{suffix}: ").strip()
-                if val == "" and default is not None:
-                    val = str(default)
-            else:
-                val = "" if default is None else str(default)
-            if val == "" and not allow_empty:
-                if not self.interactive:
-                    raise SystemExit(f"--non-interactive: no value for: {prompt}")
-                self.emit("      a value is required", self.YELLOW)
-                continue
-            if validate and val != "":
-                good, res = validate(val)
-                if not good:
-                    if not self.interactive:
-                        raise SystemExit(f"--non-interactive: {prompt}: {res}")
-                    self.emit(f"      {res}", self.YELLOW)
-                    continue
-                val = res
-            self._log(f"  ? {prompt}: {val}")
-            if not self.interactive:
-                self.emit(f"  ? {prompt}: {val}  (from answers)")
-            return val
-
-    def ask_yes(self, prompt, default=True, help=None):
-        d = "Y/n" if default else "y/N"
-        if help and self.interactive:
-            for ln in textwrap.wrap(help, 72):
-                self.emit(f"      {ln}", self.DIM)
-        while True:
-            if not self.interactive:
-                self.emit(f"  ? {prompt}: {'yes' if default else 'no'}  (from answers)")
-                return default
-            val = self._input(f"  ? {prompt} ({d}): ").strip().lower()
-            if val == "":
-                ans = default
-            elif val in ("y", "yes"):
-                ans = True
-            elif val in ("n", "no"):
-                ans = False
-            else:
-                self.emit("      answer y or n", self.YELLOW)
-                continue
-            self._log(f"  ? {prompt}: {'yes' if ans else 'no'}")
-            return ans
-
-    def ask_int(self, prompt, default, lo, hi, help=None):
-        def v(x):
-            try:
-                n = int(x)
-            except ValueError:
-                return False, "enter a whole number"
-            return (True, n) if lo <= n <= hi else (False, f"must be between {lo} and {hi}")
-        return self.ask(prompt, default, v, help)
-
-    def ask_choice(self, prompt, choices, default, help=None):
-        def v(x):
-            x = x.lower()
-            return (True, x) if x in choices else (False, f"choose one of: {', '.join(choices)}")
-        return self.ask(f"{prompt} ({'/'.join(choices)})", default, v, help)
-
-    def ask_secret(self, prompt, env_names=(), confirm=True, allow_empty=False):
-        if not self.interactive:
-            for name in env_names:
-                if os.environ.get(name) and len(os.environ[name]) < 4:
-                    raise SystemExit(f"${name}: use at least 4 characters")
-                if os.environ.get(name):
-                    self.emit(f"  ? {prompt}: ******** (from ${name})")
-                    self.add_secret(os.environ[name])
-                    return os.environ[name]
-            if allow_empty:
-                return ""
-            raise SystemExit(f"--non-interactive: set {' or '.join(env_names)}")
-        while True:
-            pw = self._input(f"  ? {prompt}: ", secret=True)
-            if not pw and not allow_empty:
-                self.emit("      a value is required", self.YELLOW)
-                continue
-            if pw and len(pw) < 4:
-                self.emit("      use at least 4 characters", self.YELLOW)
-                continue
-            if pw and confirm and self._input("  ? again, to confirm: ", secret=True) != pw:
-                self.emit("      the two entries differ, try again", self.YELLOW)
-                continue
-            self.add_secret(pw)
-            self._log(f"  ? {prompt}: ********")
-            return pw
-
-    # ---- commands ----
-    def run(self, cmd, check=True, timeout=None, env=None, changes=True, show=True,
-            input_text=None, quiet_cmd=False):
-        """Run a command, print it, stream its output, print exit code and time.
-
-        changes=False marks read-only commands: they also run in --dry-run.
-        """
-        disp = cmd if isinstance(cmd, str) else " ".join(shlex.quote(str(c)) for c in cmd)
-        if not quiet_cmd:
-            self.emit(f"  $ {disp}", self.CYAN)
-        if self.dry_run and changes:
-            self.emit("    (dry run: not executed)", self.DIM)
-            return Result(0, "")
-        full_env = dict(os.environ)
-        full_env.update(env or {})
-        t0 = time.time()
-        try:
-            p = subprocess.Popen(cmd, shell=isinstance(cmd, str), stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT, env=full_env,
-                                 stdin=subprocess.PIPE if input_text else subprocess.DEVNULL)
-        except OSError as e:
-            self.emit(f"    -> cannot run: {e}", self.RED)
-            if check:
-                raise StepError(f"cannot run {disp}: {e}")
-            return Result(127, str(e))
-        timed_out = []
-        timer = None
-        if timeout:
-            def kill():
-                timed_out.append(True)
-                p.kill()
-            timer = threading.Timer(timeout, kill)
-            timer.start()
-        if input_text:
-            p.stdin.write(input_text.encode())
-            p.stdin.close()
-        lines = []
-        for raw in p.stdout:
-            # keep only the last state of \r progress updates
-            line = raw.decode("utf-8", "replace").rstrip("\n").split("\r")[-1].rstrip()
-            lines.append(line)
-            if show:
-                self.emit(f"    | {line}", self.DIM)
-        rc = p.wait()
-        if timer:
-            timer.cancel()
-        dt = time.time() - t0
-        if timed_out:
-            self.emit(f"    -> killed after {timeout:.0f} s timeout", self.RED)
-            rc = 124
-        else:
-            self.emit(f"    -> exit {rc} ({dt:.1f} s)", self.GREEN if rc == 0 else self.YELLOW)
-        if check and rc != 0:
-            raise StepError(f"command failed (exit {rc}): {self.mask(disp)}")
-        return Result(rc, "\n".join(lines), bool(timed_out))
-
-    def probe(self, cmd, timeout=15):
-        """Quiet read-only command: returns (rc, output) without printing."""
-        try:
-            p = subprocess.run(cmd, shell=isinstance(cmd, str), capture_output=True,
-                               text=True, timeout=timeout)
-            return p.returncode, (p.stdout + p.stderr).strip()
-        except (OSError, subprocess.TimeoutExpired) as e:
-            return 127, str(e)
-
-    # ---- files ----
-    def write_file(self, path, content, mode=0o644, owner=None, show="content",
-                   backup=True):
-        """Write a file (atomically), printing what changes. show: content|diff|none."""
-        old = None
-        if os.path.exists(path):
-            try:
-                with open(path, encoding="utf-8", errors="replace") as f:
-                    old = f.read()
-            except OSError:
-                old = None
-        own = f", owner {owner[0]}:{owner[1]}" if owner else ""
-        if old == content:
-            self.say(f"unchanged: {path} (mode {mode:04o}{own})")
-        else:
-            verb = "update" if old is not None else "create"
-            self.say(f"{verb}: {path} (mode {mode:04o}{own}, {len(content.splitlines())} lines)")
-            if show == "diff" and old is not None:
-                diff = list(difflib.unified_diff(old.splitlines(), content.splitlines(),
-                                                 "before", "after", n=1, lineterm=""))
-                self.block("\n".join(diff[2:]) or "(whitespace only)", limit=120)
-            elif show != "none":
-                self.block(content, limit=120)
-        if self.dry_run:
-            self.emit("    (dry run: not written)", self.DIM)
-            return
-        if old is not None and old != content and backup and path not in self.backed_up:
-            bak = f"{path}.fpav-backup-{self.run_stamp}"
-            shutil.copy2(path, bak)
-            self.backed_up.add(path)
-            self.note(f"previous version saved as {bak}")
-        d = os.path.dirname(path)
-        os.makedirs(d, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=d, prefix=".fpav-")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(content)
-        os.chmod(tmp, mode)
-        if owner:
-            shutil.chown(tmp, owner[0], owner[1])
-        elif old is not None:
-            st = os.stat(path)   # keep the current owner (e.g. redis:redis)
-            os.chown(tmp, st.st_uid, st.st_gid)
-        os.replace(tmp, path)
-        if old == content:
-            os.chmod(path, mode)
-            if owner:
-                shutil.chown(path, owner[0], owner[1])
-
-    def remove_path(self, path):
-        if not os.path.lexists(path):
-            self.say(f"not present: {path}")
-            return
-        self.say(f"remove: {path}")
-        if self.dry_run:
-            self.emit("    (dry run: not removed)", self.DIM)
-            return
-        if os.path.isdir(path) and not os.path.islink(path):
-            shutil.rmtree(path)
-        else:
-            os.unlink(path)
-
-    def mkdir(self, path, mode=0o755, owner=None, enforce=True):
-        """Create a directory; enforce=False leaves an existing one's mode/owner alone."""
-        exists = os.path.isdir(path)
-        if exists and os.path.ismount(path):
-            self.say(f"directory exists: {path} (a mount point: left as it is)")
-            return
-        if exists and not enforce:
-            self.say(f"directory exists: {path} (left as it is)")
-            return
-        own = f", owner {owner[0]}:{owner[1]}" if owner else ""
-        self.say(f"{'directory exists' if exists else 'create directory'}: {path} "
-                 f"(mode {mode:04o}{own})")
-        if self.dry_run:
-            return
-        os.makedirs(path, exist_ok=True)
-        os.chmod(path, mode)
-        if owner:
-            shutil.chown(path, owner[0], owner[1])
-
-
-def read_text(path, default=""):
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            return f.read()
-    except OSError:
-        return default
-
-
-def tcp_check(host, port, timeout=3.0):
-    t0 = time.time()
-    try:
-        socket.create_connection((host, int(port)), timeout=timeout).close()
-        return True, (time.time() - t0) * 1000, ""
-    except OSError as e:
-        return False, (time.time() - t0) * 1000, str(e) or e.__class__.__name__
-
-
-def resolve_host(host):
-    try:
-        return sorted({ai[4][0] for ai in socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)})
-    except OSError:
-        return []
-
-
-def os_release():
-    info = {}
-    for line in read_text("/etc/os-release").splitlines():
-        if "=" in line:
-            k, v = line.split("=", 1)
-            info[k] = v.strip().strip('"')
-    return info
-
-
-def meminfo_mb():
-    m = re.search(r"MemTotal:\s+(\d+)", read_text("/proc/meminfo"))
-    return int(m.group(1)) // 1024 if m else 0
-
-
-def disk_free_mb(path):
-    while path and not os.path.exists(path):
-        path = os.path.dirname(path)
-    st = os.statvfs(path or "/")
-    return st.f_bavail * st.f_frsize // (1024 * 1024)
-
-
-def primary_ip():
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("10.255.255.255", 1))   # no packet is sent
-            return s.getsockname()[0]
-    except OSError:
-        return ""
-
-
-def ec2_metadata():
-    """IMDSv2 lookup (1 s timeouts, no proxy). None when not on EC2."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    base = "http://169.254.169.254/latest/"
-    try:
-        req = urllib.request.Request(base + "api/token", method="PUT",
-                                     headers={"X-aws-ec2-metadata-token-ttl-seconds": "300"})
-        token = opener.open(req, timeout=1).read().decode()
-    except Exception:
-        return None
-
-    def get(path):
-        try:
-            r = urllib.request.Request(base + "meta-data/" + path,
-                                       headers={"X-aws-ec2-metadata-token": token})
-            return opener.open(r, timeout=1).read().decode().strip()
-        except Exception:
-            return ""
-    md = {k: get(p) for k, p in (("instance_id", "instance-id"),
-                                 ("instance_type", "instance-type"),
-                                 ("az", "placement/availability-zone"),
-                                 ("region", "placement/region"),
-                                 ("private_ip", "local-ipv4"),
-                                 ("mac", "mac"))}
-    if md.get("mac"):
-        md["vpc_id"] = get(f"network/interfaces/macs/{md['mac']}/vpc-id")
-        md["subnet_id"] = get(f"network/interfaces/macs/{md['mac']}/subnet-id")
-        md["sg_ids"] = get(f"network/interfaces/macs/{md['mac']}/security-group-ids").replace("\n", ",")
-    return md
-
-
-def apt_mirror_hosts():
-    hosts = []
-    files = ["/etc/apt/sources.list"] + glob.glob("/etc/apt/sources.list.d/*.list") \
-        + glob.glob("/etc/apt/sources.list.d/*.sources")
-    for f in files:
-        for m in re.finditer(r"(?m)^(?:deb\s+(?:\[[^\]]*\]\s+)?|URIs:\s*)(https?)://([^/\s:]+)",
-                             read_text(f)):
-            item = (m.group(1), m.group(2))
-            if item not in hosts:
-                hosts.append(item)
-    return hosts
-
-
-def systemd_running():
-    return os.path.isdir("/run/systemd/system")
-
-
-def managed_block(text, name, lines, comment="#"):
-    """Replace or append the block between our markers."""
-    begin = f"{comment} >>> {name} (managed by fpolicy-av wizard) >>>"
-    end = f"{comment} <<< {name} <<<"
-    body = "\n".join([begin] + list(lines) + [end])
-    pattern = re.compile(re.escape(begin) + r".*?" + re.escape(end), re.DOTALL)
-    if pattern.search(text):
-        return pattern.sub(lambda _: body, text, count=1)
-    if text and not text.endswith("\n"):
-        text += "\n"
-    return text + ("\n" if text else "") + body + "\n"
-
-
-def remove_managed_block(text, name, comment="#"):
-    begin = f"{comment} >>> {name} (managed by fpolicy-av wizard) >>>"
-    end = f"{comment} <<< {name} <<<"
-    pattern = re.compile(r"\n?" + re.escape(begin) + r".*?" + re.escape(end) + r"\n?", re.DOTALL)
-    return pattern.sub("\n", text).rstrip("\n") + "\n" if pattern.search(text) else text
-
-
-def v_host(x):
-    x = x.strip()
-    try:
-        ipaddress.ip_address(x)
-        return True, x
-    except ValueError:
-        pass
-    if re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", x):
-        return True, x
-    return False, "enter an IP address or a DNS name"
-
-
-def v_port(x):
-    return (True, int(x)) if x.isdigit() and 1 <= int(x) <= 65535 else (False, "enter a port 1-65535")
-
-
-def v_abs_path(x):
-    x = x.strip().rstrip("/") or "/"
-    if not x.startswith("/") or " " in x:
-        return False, "enter an absolute path without spaces"
-    return True, os.path.normpath(x)
-
-
-def v_ip_list(x):
-    out = []
-    for item in re.split(r"[,\s]+", x.strip()):
-        if not item:
-            continue
-        try:
-            out.append(str(ipaddress.ip_network(item, strict=False)))
-        except ValueError:
-            return False, f"'{item}' is not an IP address or CIDR"
-    return True, ",".join(out)
-
-
-def v_host_list(x):
-    out = []
-    for item in re.split(r"[,\s]+", x.strip()):
-        if not item:
-            continue
-        host, _, port = item.rpartition(":")
-        if not host or not port.isdigit():
-            return False, f"'{item}': use host:port"
-        out.append(item)
-    return (True, ",".join(out)) if out else (False, "enter at least one host:port")
-# ======================= END COMMON
+# Shared wizard code (console output, prompts, command runner, file writes):
+# fpav_common.py, next to this file.
+sys.dont_write_bytecode = True   # keep the kit folder free of __pycache__
+try:
+    from fpav_common import (  # noqa: E402
+        StepError, UI, read_text, tcp_check, resolve_host, meminfo_mb, disk_free_mb,
+        apt_mirror_hosts, Preflight, managed_block, remove_managed_block, v_host, v_port,
+        v_abs_path, v_ip_list, v_host_list, v_proxy, attempt_step, APT_OPTS, APT_ENV,
+        step_apt_update)
+    # antivirus backends (ClamAV, Trend Micro placeholder): the av_backends folder
+    import av_backends  # noqa: E402
+    from av_backends import BackendNotImplemented  # noqa: E402
+    # ClamAV facts shown by the preflight (signature CDN, free disk for signatures)
+    from av_backends.clamav import CLAMAV_CDN, CLAMD_DB  # noqa: E402
+except ImportError as _e:
+    sys.exit(f"fpav_common.py or the av_backends folder is missing next to "
+             f"{os.path.basename(__file__)} ({_e}).\n"
+             "Copy the whole linux-scanner-kit folder and run the wizard from it.")
 
 
 # ------------------------------------------------------------- validators ---
@@ -661,12 +128,6 @@ def v_account(x):
     if not x or " " in x:
         return False, "enter DOMAIN\\user, user@domain or user"
     return True, x
-
-
-def v_proxy(x):
-    if re.fullmatch(r"https?://[^\s/:]+:\d+/?", x.strip()):
-        return True, x.strip().rstrip("/")
-    return False, "use http://host:port"
 
 
 def split_user(account):
@@ -692,96 +153,72 @@ def load_server_module():
 
 
 # ============================================================== PHASE 1 =====
-def preflight(ui, args):
-    ui.phase(1, 4, "Preflight checks (read-only)")
-    facts = {"fail": False}
-
-    def row(status, label, detail):
-        fn = {"OK": ui.ok, "WARN": ui.warn, "FAIL": ui.fail, "INFO": ui.say}[status]
-        fn(f"{label:<26} {detail}" if status != "INFO" else f"[INFO] {label:<26} {detail}")
-        if status == "FAIL":
-            facts["fail"] = True
-
-    is_root = os.geteuid() == 0
-    row("OK" if is_root else ("WARN" if args.dry_run else "FAIL"), "running as root",
-        "yes" if is_root else "no (run with sudo)")
-
-    osr = os_release()
-    facts["os"] = osr
-    name = f"{osr.get('PRETTY_NAME', 'unknown')}"
-    if osr.get("ID") == "ubuntu" and osr.get("VERSION_ID") in ("22.04", "24.04"):
-        row("OK", "operating system", name)
-    elif shutil.which("apt-get"):
-        row("WARN", "operating system", f"{name} (tested on Ubuntu 22.04 and 24.04 only)")
-    else:
-        row("FAIL", "operating system", f"{name}: needs Ubuntu (apt)")
-
-    row("OK" if sys.version_info >= (3, 8) else "FAIL", "python",
-        sys.version.split()[0] + ("" if sys.version_info >= (3, 8) else " (needs 3.8+)"))
-    row("OK" if systemd_running() else ("WARN" if args.dry_run else "FAIL"), "systemd",
-        "running" if systemd_running() else "not PID 1 (the service needs systemd)")
-    row("OK" if os.path.exists(SERVER_SRC) else "FAIL", "fpolicy_av_linux.py",
-        SERVER_SRC if os.path.exists(SERVER_SRC) else "missing next to this wizard")
-
-    md = ec2_metadata()
-    facts["ec2"] = md
-    if md:
-        row("OK", "EC2 instance", f"{md.get('instance_id')} ({md.get('instance_type')}, "
-                                  f"{md.get('az')})")
-        ui.kv("private IP", md.get("private_ip", ""))
-        ui.kv("VPC / subnet", f"{md.get('vpc_id', '')} / {md.get('subnet_id', '')}")
-        ui.kv("security groups", md.get("sg_ids", ""))
-    else:
-        row("INFO", "EC2 instance", "no instance metadata (not EC2, or IMDS disabled)")
-    facts["ip"] = (md or {}).get("private_ip") or primary_ip()
-    row("INFO", "primary IP address", facts["ip"] or "unknown")
-
+def _preflight_resources(ui, pf):
     cpus = os.cpu_count() or 1
     mem = meminfo_mb()
-    facts["cpus"], facts["mem_mb"] = cpus, mem
-    mem_status = "OK" if mem >= 3800 else "WARN"
-    row(mem_status, "CPU / memory", f"{cpus} vCPU, {mem} MB RAM" +
-        ("" if mem >= 3800 else " (the full ClamAV database needs ~1.5 GB, more "
-                                "while reloading: 4 GB+ recommended)"))
+    pf.facts["cpus"], pf.facts["mem_mb"] = cpus, mem
+    enough = mem >= 3800
+    pf.row("OK" if enough else "WARN", "CPU / memory", f"{cpus} vCPU, {mem} MB RAM" +
+           ("" if enough else " (the full ClamAV database needs ~1.5 GB, more "
+                              "while reloading: 4 GB+ recommended)"))
     free = disk_free_mb(CLAMD_DB)
-    row("OK" if free >= 2048 else "WARN", "free disk for signatures", f"{free} MB")
+    pf.row("OK" if free >= 2048 else "WARN", "free disk for signatures", f"{free} MB")
+    _, out = ui.probe(["timedatectl", "show", "-p", "NTPSynchronized", "--value"])
+    pf.row("OK" if out.strip() == "yes" else "WARN", "clock synchronised",
+           out.strip() or "unknown (SMB/AD logins need a correct clock)")
 
-    rc, out = ui.probe(["timedatectl", "show", "-p", "NTPSynchronized", "--value"])
-    row("OK" if out.strip() == "yes" else "WARN", "clock synchronised",
-        out.strip() or "unknown (SMB/AD logins need a correct clock)")
 
+def _preflight_downloads(pf):
     mirrors = apt_mirror_hosts()
-    facts["mirror_ok"] = True
+    pf.facts["mirror_ok"] = True
     for scheme, host in mirrors[:3]:
         ok, ms, err = tcp_check(host, 443 if scheme == "https" else 80, 5)
-        row("OK" if ok else "WARN", "package mirror", f"{host} {'reachable' if ok else err} "
-                                                     f"({ms:.0f} ms)")
-        facts["mirror_ok"] = facts["mirror_ok"] and ok
+        pf.row("OK" if ok else "WARN", "package mirror", f"{host} {'reachable' if ok else err} "
+                                                        f"({ms:.0f} ms)")
+        pf.facts["mirror_ok"] = pf.facts["mirror_ok"] and ok
     if not mirrors:
-        row("WARN", "package mirror", "no apt sources found")
+        pf.row("WARN", "package mirror", "no apt sources found")
     ok, ms, err = tcp_check(CLAMAV_CDN, 443, 5)
-    facts["cdn_ok"] = ok
-    row("OK" if ok else "WARN", "ClamAV signature CDN",
-        f"{CLAMAV_CDN} {'reachable' if ok else err} ({ms:.0f} ms)")
+    pf.facts["cdn_ok"] = ok
+    pf.row("OK" if ok else "WARN", "ClamAV signature CDN",
+           f"{CLAMAV_CDN} {'reachable' if ok else err} ({ms:.0f} ms)")
 
+
+def _preflight_host(ui, pf):
     rc, _ = ui.probe(["modinfo", "cifs"])
-    facts["cifs_module"] = rc == 0
-    row("OK" if rc == 0 else "WARN", "kernel SMB client (cifs)",
-        "available" if rc == 0 else "missing: the wizard will install linux-modules-extra")
-
-    rc, out = ui.probe(["ufw", "status"])
-    facts["ufw_active"] = "Status: active" in out
-    row("INFO", "host firewall (ufw)", "active" if facts["ufw_active"] else
-        "inactive or not installed (normal on EC2: security groups filter traffic)")
-
+    pf.facts["cifs_module"] = rc == 0
+    pf.row("OK" if rc == 0 else "WARN", "kernel SMB client (cifs)",
+           "available" if rc == 0 else "missing: the wizard will install linux-modules-extra")
+    _, out = ui.probe(["ufw", "status"])
+    pf.facts["ufw_active"] = "Status: active" in out
+    pf.row("INFO", "host firewall (ufw)", "active" if pf.facts["ufw_active"] else
+           "inactive or not installed (normal on EC2: security groups filter traffic)")
     existing = [p for p in (CONF, SERVICE_FILE, SERVER_DST) if os.path.exists(p)]
-    facts["existing"] = bool(existing)
+    pf.facts["existing"] = bool(existing)
     if existing:
-        row("INFO", "existing installation", ", ".join(existing) +
-            " (re-run: previous answers are offered as defaults)")
+        pf.row("INFO", "existing installation", ", ".join(existing) +
+               " (re-run: previous answers are offered as defaults)")
     else:
-        row("INFO", "existing installation", "none")
+        pf.row("INFO", "existing installation", "none")
 
+
+def preflight(ui, args):
+    ui.phase(1, 4, "Preflight checks (read-only)")
+    pf = Preflight(ui, args.dry_run)
+    pf.check_root()
+    pf.check_os()
+    py_ok = sys.version_info >= (3, 8)
+    pf.row("OK" if py_ok else "FAIL", "python",
+           sys.version.split()[0] + ("" if py_ok else " (needs 3.8+)"))
+    pf.check_systemd("not PID 1 (the service needs systemd)")
+    have_server = os.path.exists(SERVER_SRC)
+    pf.row("OK" if have_server else "FAIL", SERVER_NAME,
+           SERVER_SRC if have_server else "missing next to this wizard")
+    pf.check_ec2()
+    _preflight_resources(ui, pf)
+    _preflight_downloads(pf)
+    _preflight_host(ui, pf)
+    facts = pf.facts
     if facts["fail"] and not args.dry_run:
         ui.emit("")
         ui.fail("preflight found blocking problems (FAIL above). Fix them and re-run.")
@@ -790,6 +227,57 @@ def preflight(ui, args):
 
 
 # ============================================================== PHASE 2 =====
+def ask_account(ui, prev):
+    """The domain account that mounts scan$: (user, NetBIOS domain)."""
+    acct_default = (f"{prev['domain']}\\{prev['user']}" if prev.get("user") and prev.get("domain")
+                    else prev.get("user"))
+    account = ui.ask("domain account that mounts scan$", acct_default, v_account,
+                     help="DOMAIN\\user or user@domain. Read-only on scan$ and NTFS read on the "
+                          "files is enough; a dedicated service account is best (e.g. "
+                          "CORP\\svc_fpav).")
+    user, dom = split_user(account)
+    if not dom:
+        dom = ui.ask("  domain (NetBIOS name, e.g. CORP)", prev.get("domain"))
+    return user, dom
+
+
+def inside_scan_root(scan_root, spath):
+    return scan_root == "/" or spath == scan_root or spath.startswith(scan_root + "/")
+
+
+def share_list_done(ui, shares, vserver):
+    """Blank share name: True when at least one share was given, else ask again."""
+    if shares:
+        return True
+    ui.emit("      add at least one share", ui.YELLOW)
+    if not ui.interactive:
+        raise SystemExit("--non-interactive: no shares for " + vserver)
+    return False
+
+
+def ask_shares(ui, prev, vserver, scan_root):
+    """The user-facing shares FPolicy watches: {name: namespace path}."""
+    ui.say("User-facing shares under this SVM (the shares FPolicy watches):")
+    shares = {}
+    prev_shares = list((prev.get("shares") or {}).items())
+    i = 0
+    while True:
+        d_name, d_path = prev_shares[i] if i < len(prev_shares) else (None, None)
+        name = ui.ask("  share name (blank when done)", d_name, v_share, allow_empty=True,
+                      help=("ONTAP: vserver cifs share show -vserver <svm> -fields path"
+                            if i == 0 else None))
+        if not name:
+            if share_list_done(ui, shares, vserver):
+                return shares
+            continue
+        spath = ui.ask(f"    namespace path of {name}", d_path or f"/{name}", v_ns_path)
+        if not inside_scan_root(scan_root, spath):
+            ui.emit(f"      {spath} is outside the scan$ path {scan_root}; not added", ui.YELLOW)
+            continue
+        shares[name] = spath
+        i += 1
+
+
 def ask_svm(ui, prev):
     prev = prev or {}
     ui.section("SVM")
@@ -813,65 +301,77 @@ def ask_svm(ui, prev):
     mnt = ui.ask("local mount point", prev.get("mnt", f"{DEFAULT_MNT_ROOT}/{vserver}"),
                  v_abs_path)
     vers = ui.ask_choice("SMB dialect", ["3.1.1", "3.0", "2.1"], prev.get("smb_version", "3.1.1"))
-    acct_default = (f"{prev['domain']}\\{prev['user']}" if prev.get("user") and prev.get("domain")
-                    else prev.get("user"))
-    account = ui.ask("domain account that mounts scan$", acct_default, v_account,
-                     help="DOMAIN\\user or user@domain. Read-only on scan$ and NTFS read on the "
-                          "files is enough; a dedicated service account is best (e.g. "
-                          "CORP\\svc_fpav).")
-    user, dom = split_user(account)
-    if not dom:
-        dom = ui.ask("  domain (NetBIOS name, e.g. CORP)", prev.get("domain"))
+    user, dom = ask_account(ui, prev)
     password = ui.ask_secret(f"password for {dom}\\{user}", (env_key(vserver), "FPAV_SVM_PASSWORD"))
-    ui.say("User-facing shares under this SVM (the shares FPolicy watches):")
-    shares = {}
-    prev_shares = list((prev.get("shares") or {}).items())
-    i = 0
-    while True:
-        d_name, d_path = prev_shares[i] if i < len(prev_shares) else (None, None)
-        name = ui.ask("  share name (blank when done)", d_name, v_share, allow_empty=True,
-                      help=("ONTAP: vserver cifs share show -vserver <svm> -fields path"
-                            if i == 0 else None))
-        if not name:
-            if not shares:
-                ui.emit("      add at least one share", ui.YELLOW)
-                if not ui.interactive:
-                    raise SystemExit("--non-interactive: no shares for " + vserver)
-                continue
-            break
-        spath = ui.ask(f"    namespace path of {name}", d_path or f"/{name}", v_ns_path)
-        if scan_root != "/" and not (spath == scan_root or spath.startswith(scan_root + "/")):
-            ui.emit(f"      {spath} is outside the scan$ path {scan_root}; not added", ui.YELLOW)
-            continue
-        shares[name] = spath
-        i += 1
+    shares = ask_shares(ui, prev, vserver, scan_root)
     return {"vserver": vserver, "cifs_server": cifs, "host": host, "scan_share": scan_share,
             "scan_root": scan_root, "mnt": mnt, "smb_version": vers, "user": user,
             "domain": dom, "password": password, "shares": shares}
 
 
-def collect(ui, facts, prev):
-    ui.phase(2, 4, "Questions (nothing is changed yet)")
-    ui.note("Press Enter to accept the value in [brackets]. Defaults come from the previous "
-            "run when there was one.")
-    plan = {}
+def backend_of(plan):
+    """The antivirus backend of a plan (ClamAV when the answers predate the choice)."""
+    return av_backends.get(plan.get("av_backend"))
 
+
+def show_not_implemented(ui, backend, err):
+    """The error box shown when a placeholder backend is chosen."""
+    ui.emit("")
+    ui.emit("  " + "!" * 76, ui.RED)
+    ui.fail(f"{backend.name}: not implemented yet")
+    for ln in textwrap.wrap(str(err), 70):
+        ui.emit(f"         {ln}", ui.RED)
+    ui.emit("         Nothing was changed on this host.", ui.RED)
+    ui.emit("  " + "!" * 76, ui.RED)
+    ui.emit("")
+
+
+def use_default_backend(ui):
+    """After a placeholder was chosen: continue with ClamAV, or quit."""
+    default = av_backends.get(av_backends.DEFAULT)
+    if not ui.interactive:
+        ui.fail(f'--non-interactive: set "av_backend": "{default.key}" in the answers file')
+        raise SystemExit(3)
+    choice = ui.ask_choice(f"Continue with {default.name} instead, or quit",
+                           [default.key, "quit"], default.key)
+    if choice == "quit":
+        raise SystemExit("stopped: nothing was changed on this host")
+    default.prepare(ui)
+    return default
+
+
+def choose_backend(ui, prev):
+    """First question: the antivirus engine. Returns the backend to install."""
+    ui.section("Antivirus engine")
+    for b in av_backends.BACKENDS.values():
+        ui.emit(f"    {b.key:<12} {b.title}")
+        ui.emit(f"    {'':<12} {b.description}", ui.DIM)
+    key = ui.ask_choice("Antivirus engine", list(av_backends.BACKENDS),
+                        prev.get("av_backend", av_backends.DEFAULT),
+                        help="The engine that decides allow or deny. clamav installs ClamAV "
+                             "on this host (the tested default). icap, http and plugin connect "
+                             "an engine that runs elsewhere or is reached through its SDK; "
+                             "trendmicro is the plugin preset for Trend Vision One.")
+    backend = av_backends.BACKENDS[key]
+    try:
+        backend.prepare(ui)
+    except BackendNotImplemented as e:
+        show_not_implemented(ui, backend, e)
+        backend = use_default_backend(ui)
+    ui.say(f"antivirus engine: {backend.title}")
+    return backend
+
+
+def collect_software(ui, facts, prev, plan, backend):
     ui.section("Software and signatures")
     plan["proxy"] = ui.ask("HTTP proxy for downloads (blank = none)", prev.get("proxy", ""),
                            v_proxy, allow_empty=True,
                            help="Only if this host reaches the internet through a proxy. "
                                 "EC2 instances with an internet or NAT gateway don't need one.")
-    plan["freshclam"] = ui.ask_yes(
-        "Download the official ClamAV signatures with freshclam?",
-        prev.get("freshclam", facts.get("cdn_ok", False)),
-        help="Needs HTTPS to database.clamav.net (~350 MB, about 1.5 GB RAM in clamd). "
-             "Without it only the lab EICAR signature is loaded.")
-    plan["lab_signature"] = ui.ask_yes(
-        "Install the lab EICAR signature (matches EICAR anywhere in a file)?",
-        prev.get("lab_signature", True),
-        help="The official EICAR signature only matches the exact 68-byte file; the lab one "
-             "also catches EICAR inside bigger files (large-file tests).")
+    backend.collect(ui, facts, prev, plan)
 
+
+def collect_svms(ui, prev):
     ui.section("SVMs and shares")
     svms = []
     prev_svms = prev.get("svms") or []
@@ -895,8 +395,10 @@ def collect(ui, facts, prev):
     mounts = [s["mnt"] for s in svms]
     if len(set(mounts)) != len(mounts):
         raise SystemExit("two SVMs use the same mount point; run the wizard again")
-    plan["svms"] = svms
+    return svms
 
+
+def collect_cache(ui, prev):
     ui.section("Shared verdict cache")
     pc = prev.get("cache") or {}
     use = ui.ask_yes("Use a shared Redis/Valkey verdict cache?", pc.get("backend", "none") != "none",
@@ -904,28 +406,31 @@ def collect(ui, facts, prev):
                           "survives restarts. Set the cache up first with setup_cache.py. Without "
                           "it each scanner keeps its own in-memory cache.")
     cache = {"backend": "none"}
-    if use:
-        cache["backend"] = ui.ask_choice("Cache engine", ["valkey", "redis"],
-                                         pc.get("backend") if pc.get("backend") in ("valkey", "redis")
-                                         else "valkey")
-        mode = ui.ask_choice("Connect directly or through Sentinel", ["direct", "sentinel"],
-                             pc.get("mode", "direct"),
-                             help="Sentinel finds the current primary after a failover.")
-        cache["mode"] = mode
-        if mode == "sentinel":
-            cache["sentinel"] = ui.ask("Sentinel servers host:port, comma-separated",
-                                       pc.get("sentinel"), v_host_list)
-            cache["sentinel_master"] = ui.ask("Monitored primary name",
-                                              pc.get("sentinel_master", "fpolicy-cache"))
-        else:
-            cache["host"] = ui.ask("Cache host", pc.get("host"), v_host)
-            cache["port"] = ui.ask("Cache port", pc.get("port", 6379), v_port)
-        cache["ttl_seconds"] = ui.ask_int("Verdict time-to-live (seconds)",
-                                          pc.get("ttl_seconds", 86400), 60, 31536000)
-        cache["password"] = ui.ask_secret("Cache password (blank if none)",
-                                          ("FPAV_CACHE_PASSWORD",), allow_empty=True)
-    plan["cache"] = cache
+    if not use:
+        return cache
+    cache["backend"] = ui.ask_choice("Cache engine", ["valkey", "redis"],
+                                     pc.get("backend") if pc.get("backend") in ("valkey", "redis")
+                                     else "valkey")
+    mode = ui.ask_choice("Connect directly or through Sentinel", ["direct", "sentinel"],
+                         pc.get("mode", "direct"),
+                         help="Sentinel finds the current primary after a failover.")
+    cache["mode"] = mode
+    if mode == "sentinel":
+        cache["sentinel"] = ui.ask("Sentinel servers host:port, comma-separated",
+                                   pc.get("sentinel"), v_host_list)
+        cache["sentinel_master"] = ui.ask("Monitored primary name",
+                                          pc.get("sentinel_master", "fpolicy-cache"))
+    else:
+        cache["host"] = ui.ask("Cache host", pc.get("host"), v_host)
+        cache["port"] = ui.ask("Cache port", pc.get("port", 6379), v_port)
+    cache["ttl_seconds"] = ui.ask_int("Verdict time-to-live (seconds)",
+                                      pc.get("ttl_seconds", 86400), 60, 31536000)
+    cache["password"] = ui.ask_secret("Cache password (blank if none)",
+                                      ("FPAV_CACHE_PASSWORD",), allow_empty=True)
+    return cache
 
+
+def collect_server(ui, facts, prev):
     ui.section("Scanner behaviour")
     ps = prev.get("server") or {}
     srv = {}
@@ -943,6 +448,8 @@ def collect(ui, facts, prev):
                         help="Open = allow when clamd is down or a file can't be read. Must match "
                              "ONTAP: -is-mandatory true for closed, false for open.")
     srv["fail_mode"] = "closed" if closed else "open"
+    # every interface by default (ONTAP connects from the data LIFs): allowed_clients and
+    # the security group restrict who can connect
     srv["bind"] = ui.ask("Listen address", ps.get("bind", "0.0.0.0"), v_host)
     srv["port"] = ui.ask("Listen port", ps.get("port", 9898), v_port)
     cpus = facts.get("cpus", 2)
@@ -955,8 +462,10 @@ def collect(ui, facts, prev):
         help="The SVM data LIFs ONTAP connects from (LIFs whose service policy includes "
              "data-fpolicy-client). A wrong list makes ONTAP fail to connect, so leave it "
              "blank first and restrict with the security group; tighten it later.")
-    plan["server"] = srv
+    return srv
 
+
+def collect_host(ui, facts, prev, plan):
     ui.section("This host")
     plan["scanner_ip"] = ui.ask("This scanner's IP address as ONTAP reaches it",
                                 facts.get("ip") or prev.get("scanner_ip"), v_host,
@@ -968,8 +477,22 @@ def collect(ui, facts, prev):
                                  prev.get("service", True))
     plan["firewall"] = False
     if facts.get("ufw_active"):
-        plan["firewall"] = ui.ask_yes(f"ufw is active: allow TCP {srv['port']} from the FPolicy "
-                                      f"clients?", prev.get("firewall", True))
+        plan["firewall"] = ui.ask_yes(f"ufw is active: allow TCP {plan['server']['port']} from "
+                                      f"the FPolicy clients?", prev.get("firewall", True))
+
+
+def collect(ui, facts, prev):
+    ui.phase(2, 4, "Questions (nothing is changed yet)")
+    ui.note("Press Enter to accept the value in [brackets]. Defaults come from the previous "
+            "run when there was one.")
+    plan = {}
+    backend = choose_backend(ui, prev)
+    plan["av_backend"] = backend.key
+    collect_software(ui, facts, prev, plan, backend)
+    plan["svms"] = collect_svms(ui, prev)
+    plan["cache"] = collect_cache(ui, prev)
+    plan["server"] = collect_server(ui, facts, prev)
+    collect_host(ui, facts, prev, plan)
     return plan
 
 
@@ -1055,23 +578,31 @@ def ontap_text(plan):
     return "\n".join(out) + "\n"
 
 
+def yes_no(flag):
+    return "yes" if flag else "no"
+
+
+def cache_summary(c):
+    if c["backend"] == "none":
+        return "local only"
+    target = c.get("sentinel") if c.get("mode") == "sentinel" else f"{c['host']}:{c['port']}"
+    return f"{c['backend']} {c.get('mode')} {target}, TTL {c['ttl_seconds']} s"
+
+
 def summary(ui, plan, facts):
     ui.phase(3, 4, "Summary (nothing is changed yet)")
     ui.section("What will be configured")
+    backend = backend_of(plan)
+    ui.kv("antivirus engine", backend.title)
     ui.kv("proxy", plan["proxy"] or "none")
-    ui.kv("signatures", ("official (freshclam)" if plan["freshclam"] else "no official") +
-          (" + lab EICAR" if plan["lab_signature"] else ""))
+    for label, value in backend.summary_rows(plan):
+        ui.kv(label, value)
     for s in plan["svms"]:
         ui.kv(f"SVM {s['vserver']}", f"//{s['host']}/{s['scan_share']} -> {s['mnt']} "
                                      f"(SMB {s['smb_version']}, {s['domain']}\\{s['user']})")
         for name, spath in s["shares"].items():
             ui.kv(f"  share {name}", f"{spath} -> {local_share_path(s, spath)}")
-    c = plan["cache"]
-    if c["backend"] == "none":
-        ui.kv("verdict cache", "local only")
-    else:
-        target = c.get("sentinel") if c.get("mode") == "sentinel" else f"{c['host']}:{c['port']}"
-        ui.kv("verdict cache", f"{c['backend']} {c.get('mode')} {target}, TTL {c['ttl_seconds']} s")
+    ui.kv("verdict cache", cache_summary(plan["cache"]))
     srv = plan["server"]
     ui.kv("listen", f"{srv['bind']}:{srv['port']} (ONTAP connects to {plan['scanner_ip']})")
     ui.kv("sync limit / deadline", f"{srv['sync_limit_mb']} MB / {srv['sync_deadline_s']} s")
@@ -1079,9 +610,8 @@ def summary(ui, plan, facts):
                        f"{'true' if srv['fail_mode'] == 'closed' else 'false'})")
     ui.kv("workers", f"{srv['workers']} screen, {srv['bg_workers']} background")
     ui.kv("allowed FPolicy clients", srv["allowed_clients"] or "any")
-    ui.kv("fstab / service / ufw", f"{'yes' if plan['fstab'] else 'no'} / "
-                                   f"{'yes' if plan['service'] else 'no'} / "
-                                   f"{'yes' if plan['firewall'] else 'no'}")
+    ui.kv("fstab / service / ufw", f"{yes_no(plan['fstab'])} / {yes_no(plan['service'])} / "
+                                   f"{yes_no(plan['firewall'])}")
     ui.section("ONTAP prerequisite: create scan$ BEFORE the mount step")
     ui.note("The mount step fails if the share doesn't exist yet. Run these on the cluster now "
             "if you haven't (all ONTAP commands are also printed and saved at the end):")
@@ -1090,66 +620,6 @@ def summary(ui, plan, facts):
 
 
 # ============================================================== PHASE 4 =====
-def clamd_settings(plan, facts):
-    threads = max(8, plan["server"]["workers"] + plan["server"]["bg_workers"])
-    st = {
-        "LocalSocket": CLAMD_SOCK,
-        "LocalSocketGroup": "clamav",
-        "LocalSocketMode": "660",
-        "FixStaleSocket": "true",
-        "StreamMaxLength": f"{SYNC_LIMIT_MAX_MB}M",
-        "MaxFileSize": "2000M",
-        "MaxScanSize": "2000M",
-        "MaxScanTime": "600000",
-        "MaxThreads": str(min(threads, 64)),
-        "EnableVersionCommand": "true",
-    }
-    if facts.get("mem_mb", 0) and facts["mem_mb"] < 3800:
-        st["ConcurrentDatabaseReload"] = "false"
-    return st
-
-
-WHY_CLAMD = {
-    "LocalSocket": "UNIX socket: needed for fdpass",
-    "LocalSocketGroup": "the fpolicy-av user joins this group",
-    "LocalSocketMode": "only root and the clamav group may connect",
-    "FixStaleSocket": "remove a stale socket after a crash",
-    "StreamMaxLength": "INSTREAM fallback cap",
-    "MaxFileSize": "Ubuntu default 25M would skip bigger files",
-    "MaxScanSize": "Ubuntu default 100M",
-    "MaxScanTime": "10 min for large background scans",
-    "MaxThreads": "screen + background workers",
-    "EnableVersionCommand": "Ubuntu default false; the cache key needs it",
-    "ConcurrentDatabaseReload": "less than 4 GB RAM: don't load 2 databases at once",
-}
-
-
-def edit_clamd_conf(text, settings):
-    """Set directives in place (first occurrence), drop duplicates, append missing."""
-    seen, out, changes = set(), [], []
-    for line in text.splitlines():
-        key = line.split()[0] if line.strip() and not line.lstrip().startswith("#") else None
-        if key in settings:
-            old = line.split(None, 1)[1].strip() if len(line.split(None, 1)) > 1 else ""
-            if key in seen:
-                continue
-            seen.add(key)
-            if old != settings[key]:
-                changes.append((key, old, settings[key]))
-            out.append(f"{key} {settings[key]}")
-        elif line.strip() == "Example":
-            continue
-        else:
-            out.append(line)
-    missing = [k for k in settings if k not in seen]
-    if missing:
-        out.append("# added by the fpolicy-av wizard")
-        for k in missing:
-            out.append(f"{k} {settings[k]}")
-            changes.append((k, "(not set)", settings[k]))
-    return "\n".join(out) + "\n", changes
-
-
 def step_proxy(ui, plan, facts):
     if not plan["proxy"]:
         if os.path.exists(APT_PROXY_CONF):
@@ -1162,38 +632,18 @@ def step_proxy(ui, plan, facts):
     ui.ok("apt will use the proxy")
 
 
-# Timeouts so a host without internet fails fast; wait up to 10 min for the dpkg lock
-# (unattended-upgrades often holds it right after boot); keep edited config files
-# on package upgrades instead of prompting.
-APT_OPTS = ["-o", "Acquire::http::Timeout=30", "-o", "Acquire::https::Timeout=30",
-            "-o", "Acquire::Retries=2", "-o", "Dpkg::Use-Pty=0",
-            "-o", "DPkg::Lock::Timeout=600",
-            "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"]
-APT_ENV = {"DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_MODE": "a"}
-
-
-def step_apt_update(ui, plan, facts):
-    ui.note("Timeouts are set so a host without internet access fails in about a minute "
-            "instead of hanging.")
-    ui.run(["apt-get"] + APT_OPTS + ["update"], env=APT_ENV, timeout=600)
-    ui.ok("package index refreshed")
-
-
 def step_packages(ui, plan, facts):
-    for p, why in (("clamav-daemon", "clamd, the scanning daemon"),
-                   ("clamav-freshclam", "freshclam, the signature updater"),
-                   ("clamav, clamdscan", "command-line scanners (for manual tests)"),
-                   ("cifs-utils, keyutils", "mount.cifs and its helpers, to mount scan$"),
-                   ("python3-redis", "Redis/Valkey client for the shared cache"),
-                   ("ca-certificates", "HTTPS to the signature CDN")):
+    backend = backend_of(plan)
+    packages = list(backend.packages) + BASE_PACKAGES
+    for p, why in tuple(backend.package_notes) + BASE_PACKAGE_NOTES:
         ui.kv(p, why)
-    ui.run(["apt-get"] + APT_OPTS + ["install", "-y"] + PACKAGES,
+    ui.run(["apt-get"] + APT_OPTS + ["install", "-y"] + packages,
            env=APT_ENV, timeout=1800)
-    rc, out = ui.probe(["dpkg-query", "-W", "-f", "${Package} ${Version}\n"] + PACKAGES)
+    _, out = ui.probe(["dpkg-query", "-W", "-f", "${Package} ${Version}\n"] + packages)
     ui.say("package versions now installed:")
     ui.block(out)
-    ui.note("The package starts clamav-freshclam, which begins downloading signatures in the "
-            "background right away. clamd itself is configured and started in later steps.")
+    if backend.packages_note:
+        ui.note(backend.packages_note)
     ui.ok("packages installed")
 
 
@@ -1210,156 +660,22 @@ def step_cifs(ui, plan, facts):
 
 
 def step_user(ui, plan, facts):
+    groups = backend_of(plan).service_groups
     ui.note(f"The service runs as the unprivileged user {SVC_USER}. The scan$ mounts are "
-            f"readable only by this user (and root), and it joins the clamav group to reach "
-            f"the clamd socket.")
+            f"readable only by this user (and root)" +
+            (f", and it joins the {', '.join(groups)} group to reach the clamd socket."
+             if groups else "."))
     rc, _ = ui.probe(["id", SVC_USER])
     if rc == 0:
         ui.say(f"user {SVC_USER} already exists")
     else:
         ui.run(["useradd", "--system", "--home-dir", SVC_HOME, "--create-home",
                 "--shell", "/usr/sbin/nologin", "--comment", "FPolicy AV scanner", SVC_USER])
-    ui.run(["usermod", "-a", "-G", "clamav", SVC_USER])
+    for group in groups:
+        ui.run(["usermod", "-a", "-G", group, SVC_USER])
     ui.run(["id", SVC_USER], changes=False, check=False)
     ui.mkdir(LOG_DIR, 0o750, (SVC_USER, SVC_USER))
     ui.ok(f"service account {SVC_USER} ready")
-
-
-def step_clamd_config(ui, plan, facts):
-    settings = clamd_settings(plan, facts)
-    text = read_text(CLAMD_CONF)
-    if not text and not ui.dry_run:
-        raise StepError(f"{CLAMD_CONF} not found: is clamav-daemon installed?")
-    new, changes = edit_clamd_conf(text, settings)
-    ui.say(f"{CLAMD_CONF}: directives the scanner depends on")
-    for key, old, val in changes:
-        ui.kv(key, f"{old} -> {val}   ({WHY_CLAMD.get(key, '')})")
-    for key in settings:
-        if key not in [c[0] for c in changes]:
-            ui.kv(key, f"{settings[key]} (already set)")
-    ui.write_file(CLAMD_CONF, new, 0o644, show="none")
-
-    ui.say("systemd drop-ins: Ubuntu's clamav-daemon units only start when main.cvd and "
-           "daily.cvd exist; these let clamd start with the lab signature alone.")
-    dropin = ("# fpolicy-av: start even when only the offline lab signature exists.\n"
-              "# An empty Condition line clears the package's database-existence checks.\n"
-              "[Unit]\nConditionPathExistsGlob=\n")
-    for path in CLAMD_DROPINS:
-        ui.write_file(path, dropin)
-
-    mounts = sorted({s["mnt"] for s in plan["svms"]})
-    if os.path.exists(APPARMOR_PROFILE):
-        ui.say("AppArmor: Ubuntu confines clamd. Files passed with fdpass are re-checked "
-               "against its profile, so clamd needs read access to the mount points.")
-        rules = [f"{m}/** r," for m in mounts] + [f"{m}/ r," for m in mounts]
-        cur = read_text(APPARMOR_LOCAL)
-        ui.write_file(APPARMOR_LOCAL, managed_block(cur, "fpolicy-av scan$ mounts", rules),
-                      0o644, show="diff" if cur else "content")
-        enabled = read_text("/sys/module/apparmor/parameters/enabled").strip() == "Y"
-        parser = shutil.which("apparmor_parser") or ("/sbin/apparmor_parser"
-                                                      if os.path.exists("/sbin/apparmor_parser")
-                                                      else None)
-        if enabled and parser:
-            ui.run([parser, "-r", APPARMOR_PROFILE])
-            ui.ok("clamd AppArmor profile reloaded with the mount rules")
-        else:
-            ui.skip("AppArmor is not active (or apparmor_parser missing): profile not reloaded")
-    else:
-        ui.skip(f"{APPARMOR_PROFILE} not present; no AppArmor change needed")
-    ui.run(["systemctl", "daemon-reload"])
-    ui.ok("clamd configured")
-
-
-def step_signatures(ui, plan, facts):
-    if plan["proxy"]:
-        m = re.match(r"https?://([^:/]+):(\d+)", plan["proxy"])
-        text, _ = edit_clamd_conf(read_text(FRESHCLAM_CONF),
-                                  {"HTTPProxyServer": m.group(1), "HTTPProxyPort": m.group(2)})
-        ui.write_file(FRESHCLAM_CONF, text, 0o644, show="diff")
-    got_official = False
-    if plan["freshclam"] and ui.dry_run:
-        ui.run(["systemctl", "stop", "clamav-freshclam"], check=False)
-        ui.run(["freshclam", "--stdout"], check=False)
-        ui.run(["systemctl", "enable", "--now", "clamav-freshclam"], check=False)
-        got_official = True
-    elif plan["freshclam"]:
-        ui.note("freshclam can't run while the clamav-freshclam service holds its lock, so the "
-                "service is stopped for the manual update and started again afterwards.")
-        ui.run(["systemctl", "stop", "clamav-freshclam"], check=False)
-        r = ui.run(["freshclam", "--stdout"], check=False, timeout=1200)
-        ui.run(["systemctl", "enable", "--now", "clamav-freshclam"], check=False)
-        got_official = r.ok or bool(glob.glob(os.path.join(CLAMD_DB, "daily.c[vl]d")))
-        if got_official:
-            ui.ok("official signatures present")
-        else:
-            ui.warn("freshclam failed (see its output above). Common causes: no HTTPS to "
-                    "database.clamav.net, a proxy, or the CDN rate limit (try again in an hour).")
-    if plan["lab_signature"] or not got_official:
-        if not plan["lab_signature"]:
-            ui.warn("no official signatures: installing the lab EICAR signature so clamd can "
-                    "start")
-        ui.write_file(LAB_SIG, f"Lab.EICAR-Test-File:0:*:{EICAR_HEX}\n", 0o644,
-                      owner=("clamav", "clamav") if not ui.dry_run else None)
-    ui.say(f"signature files in {CLAMD_DB}:")
-    for f in sorted(glob.glob(os.path.join(CLAMD_DB, "*"))):
-        if os.path.isfile(f):
-            ui.kv(os.path.basename(f), f"{os.path.getsize(f) / 1048576:.1f} MB")
-    ui.ok("signatures ready")
-
-
-def step_clamd_start(ui, plan, facts):
-    fav = load_server_module()
-    ui.run(["systemctl", "enable", "clamav-daemon.socket", "clamav-daemon.service"], check=False)
-    ui.run(["systemctl", "stop", "clamav-daemon.service"], check=False)
-    ui.run(["systemctl", "restart", "clamav-daemon.socket"])
-    ui.run(["systemctl", "start", "clamav-daemon.service"])
-    if ui.dry_run:
-        ui.skip("dry run: not waiting for clamd")
-        return "skip"
-    scanner = fav.Scanner(CLAMD_SOCK, "127.0.0.1", None, 100 * 1024 * 1024,
-                          builtin_fallback=False)
-    ui.say("waiting for clamd to load its database (the full database takes 20-90 s) ...")
-    t0 = time.time()
-    last = 0
-    while not scanner.ping(timeout=5):
-        if time.time() - t0 > 420:
-            ui.run(["systemctl", "status", "clamav-daemon", "--no-pager", "-l", "-n", "30"],
-                   check=False, changes=False)
-            raise StepError("clamd did not answer PING within 7 minutes")
-        if time.time() - last >= 10:
-            last = time.time()
-            ui.say(f"  ... {time.time() - t0:.0f} s")
-        time.sleep(2)
-    ui.ok(f"clamd answers PING after {time.time() - t0:.0f} s")
-    ver = scanner.version()
-    (ui.ok if ver != "unknown" else ui.warn)(f"clamd VERSION: {ver}")
-    rc, out = ui.probe(["ps", "-C", "clamd", "-o", "rss="])
-    if out.strip():
-        ui.kv("clamd memory (RSS)", f"{int(out.split()[0]) // 1024} MB")
-    tmp = tempfile.mkdtemp(prefix="fpav-eicar-")
-    try:
-        for label, data, expect in (("EICAR", fav.EICAR, True), ("clean", b"hello\n", False)):
-            p = os.path.join(tmp, f"{label}.txt")
-            with open(p, "wb") as f:
-                f.write(data)
-            os.chmod(tmp, 0o755)
-            for method in ("fdpass", "INSTREAM"):
-                try:
-                    if method == "fdpass":
-                        inf, sig, eng = scanner.scan_fd(p, 30)
-                    else:
-                        inf, sig, eng = scanner.scan_instream(p, 30)
-                except (OSError, RuntimeError) as e:
-                    raise StepError(f"{method} scan of the {label} test file failed: {e}")
-                res = f"FOUND {sig}" if inf else "clean"
-                if inf == expect:
-                    ui.ok(f"{method:<8} {label} test file -> {res}")
-                else:
-                    raise StepError(f"{method} {label} test file -> {res} (unexpected)")
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-    ui.run(["systemctl", "--no-pager", "-n", "0", "status", "clamav-daemon"],
-           check=False, changes=False)
 
 
 def step_creds(ui, plan, facts):
@@ -1427,9 +743,68 @@ sys.exit(1 if bad and not ok else 0)
 """
 
 
+def show_kernel_cifs_messages(ui, limit=12):
+    """The last kernel messages about cifs (like dmesg | grep -i cifs | tail, without a shell)."""
+    ui.say("last kernel messages about cifs (dmesg):")
+    rc, out = ui.probe(["dmesg"])
+    lines = [ln for ln in out.splitlines() if "cifs" in ln.lower()][-limit:]
+    if lines:
+        ui.block("\n".join(lines))
+    elif rc != 0:
+        ui.block(f"dmesg failed: {out}")
+    else:
+        ui.block("(no cifs messages)")
+
+
+def mount_scan_share(ui, s, unc):
+    """Mount one scan$ share read-only: 'mounted', 'busy' (left as it was) or 'failed'."""
+    ui.mkdir(s["mnt"], 0o755)
+    opts = mount_opts(s, for_fstab=False)
+    ui.note("Options: ro = read-only; credentials = root-only file; uid/gid/file_mode/"
+            "dir_mode = only the fpolicy-av user can read; cache=none,actimeo=0 = every "
+            "stat() returns the current size and mtime (no stale verdicts); noserverino = "
+            "stable inode numbers on SMB.")
+    if os.path.ismount(s["mnt"]):
+        ui.say(f"{s['mnt']} is already mounted: remounting with the current options")
+        if not ui.run(["umount", s["mnt"]], check=False).ok and os.path.ismount(s["mnt"]):
+            ui.warn(f"{s['mnt']} is busy and stays mounted with its old options")
+            return "busy"
+    r = ui.run(["mount", "-t", "cifs", unc, s["mnt"], "-o", opts], check=False, timeout=60)
+    if r.ok:
+        return "mounted"
+    m = re.search(r"mount error\((\d+)\)", r.out)
+    hint = MOUNT_HINTS.get(m.group(1) if m else "", "see the kernel messages below")
+    ui.fail(f"mount failed: {hint}")
+    show_kernel_cifs_messages(ui)
+    return "failed"
+
+
+def check_share_folders(ui, s):
+    """Listing and read test as the service user; returns the shares whose folder is missing."""
+    ui.run(["findmnt", "-T", s["mnt"], "-o", "TARGET,SOURCE,FSTYPE,OPTIONS"],
+           check=False, changes=False)
+    ui.run(["runuser", "-u", SVC_USER, "--", "ls", "-la", s["mnt"]], check=False,
+           changes=False)
+    missing = []
+    for name, spath in s["shares"].items():
+        local = local_share_path(s, spath)
+        if not os.path.isdir(local):
+            ui.fail(f"share {name}: {local} not found under the mount (check the share's "
+                    f"namespace path: vserver cifs share show -share-name {name} -fields path)")
+            missing.append(f"{name} path")
+            continue
+        ui.ok(f"share {name}: {local} exists")
+        r2 = ui.run(["runuser", "-u", SVC_USER, "--", sys.executable, "-c",
+                     SAMPLE_READ, local], check=False, changes=False, quiet_cmd=True)
+        if not r2.ok:
+            ui.warn(f"the account can't read files under {local}: grant it NTFS read "
+                    f"access")
+    return missing
+
+
 def step_mount(ui, plan, facts):
     failed = []
-    rc, out = ui.probe(["systemctl", "is-active", SERVICE])
+    _, out = ui.probe(["systemctl", "is-active", SERVICE])
     if out.strip() == "active":
         ui.say(f"{SERVICE} is running from an earlier install: stopping it so the mounts can be "
                f"replaced (it is started again in a later step)")
@@ -1437,44 +812,11 @@ def step_mount(ui, plan, facts):
     for s in plan["svms"]:
         unc = f"//{s['host']}/{s['scan_share']}"
         ui.section(f"{unc} -> {s['mnt']}")
-        ui.mkdir(s["mnt"], 0o755)
-        opts = mount_opts(s, for_fstab=False)
-        ui.note("Options: ro = read-only; credentials = root-only file; uid/gid/file_mode/"
-                "dir_mode = only the fpolicy-av user can read; cache=none,actimeo=0 = every "
-                "stat() returns the current size and mtime (no stale verdicts); noserverino = "
-                "stable inode numbers on SMB.")
-        if os.path.ismount(s["mnt"]):
-            ui.say(f"{s['mnt']} is already mounted: remounting with the current options")
-            if not ui.run(["umount", s["mnt"]], check=False).ok and os.path.ismount(s["mnt"]):
-                ui.warn(f"{s['mnt']} is busy and stays mounted with its old options")
-                continue
-        r = ui.run(["mount", "-t", "cifs", unc, s["mnt"], "-o", opts], check=False, timeout=60)
-        if not r.ok:
-            m = re.search(r"mount error\((\d+)\)", r.out)
-            hint = MOUNT_HINTS.get(m.group(1) if m else "", "see the kernel messages below")
-            ui.fail(f"mount failed: {hint}")
-            ui.run("dmesg 2>/dev/null | grep -i cifs | tail -n 12", check=False, changes=False)
+        state = mount_scan_share(ui, s, unc)
+        if state == "failed":
             failed.append(unc)
-            continue
-        if ui.dry_run:
-            continue
-        ui.run(["findmnt", "-T", s["mnt"], "-o", "TARGET,SOURCE,FSTYPE,OPTIONS"],
-               check=False, changes=False)
-        ui.run(["runuser", "-u", SVC_USER, "--", "ls", "-la", s["mnt"]], check=False,
-               changes=False)
-        for name, spath in s["shares"].items():
-            local = local_share_path(s, spath)
-            if os.path.isdir(local):
-                ui.ok(f"share {name}: {local} exists")
-                r2 = ui.run(["runuser", "-u", SVC_USER, "--", sys.executable, "-c",
-                             SAMPLE_READ, local], check=False, changes=False, quiet_cmd=True)
-                if not r2.ok:
-                    ui.warn(f"the account can't read files under {local}: grant it NTFS read "
-                            f"access")
-            else:
-                ui.fail(f"share {name}: {local} not found under the mount (check the share's "
-                        f"namespace path: vserver cifs share show -share-name {name} -fields path)")
-                failed.append(f"{name} path")
+        if state == "mounted" and not ui.dry_run:
+            failed += check_share_folders(ui, s)
     if failed:
         raise StepError("mount problems: " + ", ".join(failed))
 
@@ -1484,8 +826,8 @@ def step_fstab(ui, plan, facts):
              for s in plan["svms"]]
     ui.note("_netdev = mount after the network is up; nofail = boot neither waits for nor "
             "fails on an unreachable SVM; x-systemd.mount-timeout = give up after 30 s.")
-    cur = read_text("/etc/fstab")
-    ui.write_file("/etc/fstab", managed_block(cur, "fpolicy-av scan$ mounts", lines), 0o644,
+    cur = read_text(FSTAB)
+    ui.write_file(FSTAB, managed_block(cur, MOUNTS_BLOCK, lines), 0o644,
                   show="diff")
     ui.run(["systemctl", "daemon-reload"])
     ui.say("syntax check of the new lines (findmnt --verify on a copy holding only them):")
@@ -1556,8 +898,8 @@ def scanner_conf_text(plan):
              f"allowed_clients = {srv['allowed_clients']}",
              "stats_interval_s = 300", "sigver_refresh_s = 300", "raw_dump = 10",
              "require_cifs_mount = true", "probe_codes = false",
-             f"log = {LOG_DIR}/fpolicy_av.log", "log_level = info", "",
-             "[clamd]", f"socket = {CLAMD_SOCK}", "", "[cache]"]
+             f"log = {LOG_DIR}/fpolicy_av.log", "log_level = info", ""]
+    lines += backend_of(plan).conf_lines(plan) + ["", "[cache]"]
     c = plan["cache"]
     lines += [f"{k} = {v}" for k, v in c.items() if k != "mode" and v != ""]
     lines += ["", "[shares]",
@@ -1576,19 +918,26 @@ def step_config(ui, plan, facts):
 
 def step_install_server(ui, plan, facts):
     ui.mkdir(OPT_DIR, 0o755)
-    ui.say(f"copy {SERVER_SRC} -> {SERVER_DST}")
+    ui.say(f"copy {SERVER_SRC} -> {SERVER_DST} (mode 0750, owner root:{SVC_USER}: "
+           f"root and the service account only)")
     if not ui.dry_run:
         shutil.copy2(SERVER_SRC, SERVER_DST)
-        os.chmod(SERVER_DST, 0o755)
+        shutil.chown(SERVER_DST, "root", SVC_USER)
+        os.chmod(SERVER_DST, SERVER_MODE)
         readme = os.path.join(HERE, "README.md")
         if os.path.exists(readme):
             shutil.copy2(readme, os.path.join(OPT_DIR, "README.md"))
     ui.say(f"health check as {SVC_USER} (the same user the service runs as):")
     r = ui.run(["runuser", "-u", SVC_USER, "--", sys.executable, SERVER_DST, "--config", CONF,
                 "--check"], check=False, changes=ui.dry_run)
+    if not backend_of(plan).ready(plan):
+        ui.warn(f"the engine settings are not finished, so the health check can't pass yet: "
+                f"see {ENGINE_NOTES}")
+        return None
     if not r.ok and not ui.dry_run:
         raise StepError("health check failed (FAIL lines above)")
     ui.ok("server installed and healthy")
+    return None
 
 
 def mount_unit(path):
@@ -1607,21 +956,24 @@ def mount_unit(path):
 
 def unit_text(plan):
     mounts = " ".join(mount_unit(s["mnt"]) for s in plan["svms"]) if plan["fstab"] else ""
-    return textwrap.dedent(f"""\
+    backend = backend_of(plan)
+    after = " ".join(("network-online.target", "remote-fs.target") + tuple(backend.unit_after))
+    wants = " ".join(("network-online.target",) + tuple(backend.unit_after))
+    text = textwrap.dedent(f"""\
         # Written by setup_scanner.py {WIZARD_VERSION}
         [Unit]
         Description=ONTAP FPolicy antivirus scanner (lab, fpolicy_av_linux.py)
         Documentation=file:{OPT_DIR}/README.md
         # Wait for the scan$ mount attempts (fstab nofail: the service still starts if a
         # mount fails, and then answers by fail_mode instead of allowing unscanned).
-        After=network-online.target remote-fs.target clamav-daemon.socket {mounts}
-        Wants=network-online.target clamav-daemon.socket {mounts}
+        After={after} {mounts}
+        Wants={wants} {mounts}
 
         [Service]
         Type=simple
         User={SVC_USER}
         Group={SVC_USER}
-        SupplementaryGroups=clamav
+        SupplementaryGroups=@GROUPS@
         ExecStart=/usr/bin/python3 {SERVER_DST} --config {CONF}
         Restart=always
         RestartSec=5
@@ -1643,6 +995,9 @@ def unit_text(plan):
         [Install]
         WantedBy=multi-user.target
         """)
+    if backend.service_groups:
+        return text.replace("@GROUPS@", " ".join(backend.service_groups))
+    return text.replace("SupplementaryGroups=@GROUPS@\n", "")
 
 
 LOGROTATE_TEXT = f"""# Written by setup_scanner.py
@@ -1667,6 +1022,10 @@ def step_service(ui, plan, facts):
     ui.write_file(SERVICE_FILE, unit_text(plan))
     ui.write_file(LOGROTATE, LOGROTATE_TEXT)
     ui.run(["systemctl", "daemon-reload"])
+    if not backend_of(plan).ready(plan):
+        ui.warn(f"installed but not started: finish the engine settings ({ENGINE_NOTES}), then "
+                f"run  sudo systemctl enable --now {SERVICE}")
+        return None
     ui.run(["systemctl", "enable", SERVICE])
     ui.run(["systemctl", "restart", SERVICE])
     if ui.dry_run:
@@ -1688,6 +1047,9 @@ def step_service(ui, plan, facts):
 def step_selftest(ui, plan, facts):
     if not plan["service"]:
         ui.skip("service not installed")
+        return "skip"
+    if not backend_of(plan).ready(plan):
+        ui.skip("service not started (engine settings not finished)")
         return "skip"
     ui.note("This process plays ONTAP: it opens an FPolicy connection to the scanner, does the "
             "handshake and sends screen requests for a real file, a missing file and an "
@@ -1731,6 +1093,12 @@ def step_handoff(ui, plan, facts):
             f"--answers to reuse every answer except the passwords.")
     ui.say("ONTAP commands (saved in " + ONTAP_TXT + "):")
     ui.block(text, prefix="    ", limit=400)
+    notes = backend_of(plan).setup_notes(plan)
+    if notes:
+        ui.write_file(ENGINE_NOTES, notes, 0o640, ("root", SVC_USER) if not ui.dry_run else None,
+                      show="none")
+        ui.say(f"engine set-up notes (saved in {ENGINE_NOTES}):")
+        ui.block(notes, prefix="    ", limit=200)
     ui.ok("hand-off files written")
 
 
@@ -1739,12 +1107,14 @@ def answers_to_save(plan):
     for s in a["svms"]:
         s.pop("password", None)
     a["cache"].pop("password", None)
+    for key in backend_of(plan).secret_keys:
+        a.pop(key, None)
     a["wizard"], a["version"] = WIZARD, WIZARD_VERSION
     a["saved"] = datetime.datetime.now().isoformat(timespec="seconds")
     return a
 
 
-STEPS = [
+BASE_STEPS_BEFORE = [
     ("Configure the download proxy", "Only when you gave a proxy: apt (and freshclam) use it.",
      step_proxy),
     ("Refresh the package index", "apt-get update, with timeouts so it can't hang.",
@@ -1754,12 +1124,9 @@ STEPS = [
     ("Check the kernel SMB client", "mount -t cifs needs the cifs kernel module.", step_cifs),
     ("Create the service account", "A dedicated unprivileged user runs the scanner.",
      step_user),
-    ("Configure clamd", "Socket, size limits and the VERSION command in clamd.conf; systemd "
-     "and AppArmor adjustments Ubuntu needs.", step_clamd_config),
-    ("Install virus signatures", "Official signatures with freshclam and/or the lab EICAR "
-     "signature.", step_signatures),
-    ("Start clamd and test it", "Start the daemon, wait for the database, and scan an EICAR "
-     "and a clean test file both ways (fdpass and INSTREAM).", step_clamd_start),
+]
+# here: the antivirus backend's steps (av_backends/, e.g. clamav.py)
+BASE_STEPS_AFTER = [
     ("Store the SMB credentials", "One root-only credentials file per SVM for mount.cifs.",
      step_creds),
     ("Check network access to the SVMs", "DNS and TCP 445 to each SMB endpoint before "
@@ -1784,10 +1151,81 @@ STEPS = [
 ]
 
 
+def install_steps(backend):
+    """The install steps: the common ones, with the antivirus backend's steps after
+    the service account is created (ClamAV: configure, signatures, start and test)."""
+    return BASE_STEPS_BEFORE + backend.install_steps() + BASE_STEPS_AFTER
+
+
+STEPS = install_steps(av_backends.get(av_backends.DEFAULT))   # the ClamAV install
+
+
 def skip_step(fn, plan):
     if fn is step_fstab and not plan["fstab"]:
         return "you chose not to add fstab entries"
     return None
+
+
+def saved_answers():
+    """The answers saved by the last install ({} when there are none)."""
+    return json.loads(read_text(ANSWERS) or "{}") if os.path.exists(ANSWERS) else {}
+
+
+def installed_mounts():
+    """Mount points to remove: from the saved answers and the fstab block.
+
+    Returns (mount points, current /etc/fstab text, True when the block is there).
+    """
+    prev = saved_answers()
+    mounts = [s["mnt"] for s in prev.get("svms", [])]
+    fstab = read_text(FSTAB)
+    m = re.search(r">>> fpolicy-av scan\$ mounts.*?<<<", fstab, re.DOTALL)
+    if m:
+        for line in m.group(0).splitlines()[1:-1]:
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] not in mounts:
+                mounts.append(parts[1])
+    return mounts, fstab, bool(m)
+
+
+def uninstall_service(ui):
+    ui.section("Service")
+    ui.run(["systemctl", "disable", "--now", SERVICE], check=False)
+    ui.remove_path(SERVICE_FILE)
+    ui.remove_path(LOGROTATE)
+    ui.run(["systemctl", "daemon-reload"], check=False)
+
+
+def uninstall_mounts(ui, mounts, fstab, in_fstab):
+    ui.section("Mounts")
+    for mnt in mounts:
+        if os.path.ismount(mnt):
+            ui.run(["umount", mnt], check=False)
+        else:
+            ui.say(f"not mounted: {mnt}")
+    if in_fstab:
+        ui.write_file(FSTAB, remove_managed_block(fstab, MOUNTS_BLOCK),
+                      0o644, show="diff")
+    for mnt in mounts:
+        if os.path.isdir(mnt) and not os.path.ismount(mnt) and not os.listdir(mnt):
+            ui.remove_path(mnt)
+
+
+def uninstall_files(ui, keep_logs):
+    ui.section("Files")
+    ui.remove_path(OPT_DIR)
+    for path in (CONF, CRED_DIR, ANSWERS, ONTAP_TXT, ENGINE_NOTES, ENGINE_SECRET):
+        ui.remove_path(path)
+    for path in glob.glob(CONF + ".fpav-backup-*"):
+        ui.remove_path(path)
+    if os.path.isdir(CONF_DIR) and not os.listdir(CONF_DIR):
+        ui.remove_path(CONF_DIR)
+    elif os.path.isdir(CONF_DIR):
+        ui.note(f"{CONF_DIR} kept: it still holds {', '.join(os.listdir(CONF_DIR))}")
+    if not keep_logs:
+        ui.remove_path(LOG_DIR)
+    if os.path.exists(APT_PROXY_CONF):
+        ui.remove_path(APT_PROXY_CONF)
 
 
 def execute(ui, steps, plan, facts):
@@ -1801,34 +1239,9 @@ def execute(ui, steps, plan, facts):
             ui.skip(reason)
             results.append((title, "skip", 0.0))
             continue
-        t0 = time.time()
-        while True:
-            try:
-                ret = fn(ui, plan, facts)
-                status = "skip" if ret == "skip" and ui.step_status == "ok" else ui.step_status
-                results.append((title, status, time.time() - t0))
-                break
-            except (StepError, OSError, ValueError, RuntimeError) as e:
-                ui.fail(str(e) if isinstance(e, StepError) else f"{e.__class__.__name__}: {e}")
-                if ui.dry_run:
-                    ui.note("dry run: continuing with the next step")
-                    results.append((title, "fail", time.time() - t0))
-                    break
-                if not ui.interactive:
-                    results.append((title, "fail", time.time() - t0))
-                    finish(ui, results, plan, aborted=True)
-                    sys.exit(1)
-                choice = ui.ask_choice("Retry, skip this step, or abort", ["r", "s", "a"], "r")
-                if choice == "r":
-                    ui.step_status = "ok"
-                    continue
-                if choice == "s":
-                    ui.warn("step skipped after a failure")
-                    results.append((title, "fail", time.time() - t0))
-                    break
-                results.append((title, "fail", time.time() - t0))
-                finish(ui, results, plan, aborted=True)
-                sys.exit(1)
+        if attempt_step(ui, title, fn, plan, facts, results, explain=True) == "abort":
+            finish(ui, results, plan, aborted=True)
+            sys.exit(1)
     return results
 
 
@@ -1873,17 +1286,8 @@ def finish(ui, results, plan, aborted=False):
 def uninstall(ui):
     ui.banner(f"{WIZARD}.py {WIZARD_VERSION}: UNINSTALL" + (" (dry run)" if ui.dry_run else ""),
               "Removes what this wizard installed. Packages (ClamAV, cifs-utils) are kept.")
-    prev = {}
-    if os.path.exists(ANSWERS):
-        prev = json.loads(read_text(ANSWERS) or "{}")
-    mounts = [s["mnt"] for s in prev.get("svms", [])]
-    fstab = read_text("/etc/fstab")
-    m = re.search(r">>> fpolicy-av scan\$ mounts.*?<<<", fstab, re.DOTALL)
-    if m:
-        for line in m.group(0).splitlines()[1:-1]:
-            parts = line.split()
-            if len(parts) >= 2 and parts[1] not in mounts:
-                mounts.append(parts[1])
+    mounts, fstab, in_fstab = installed_mounts()
+    backend = backend_of(saved_answers())
     ui.section("Plan")
     ui.kv("service", SERVICE_FILE)
     ui.kv("mounts", ", ".join(mounts) or "none found")
@@ -1891,55 +1295,15 @@ def uninstall(ui):
     if not ui.ask_yes("Proceed?", not ui.interactive):
         sys.exit("aborted")
     keep_logs = ui.ask_yes(f"Keep the decision logs in {LOG_DIR}?", True)
-    revert_clamd = ui.ask_yes("Remove the clamd systemd drop-ins, AppArmor rules and the lab "
-                              "EICAR signature?", True)
+    revert_backend = bool(backend.uninstall_question) and ui.ask_yes(backend.uninstall_question,
+                                                                     True)
     remove_user = ui.ask_yes(f"Remove the {SVC_USER} user?", True)
 
-    ui.section("Service")
-    ui.run(["systemctl", "disable", "--now", SERVICE], check=False)
-    ui.remove_path(SERVICE_FILE)
-    ui.remove_path(LOGROTATE)
-    ui.run(["systemctl", "daemon-reload"], check=False)
-    ui.section("Mounts")
-    for mnt in mounts:
-        if os.path.ismount(mnt):
-            ui.run(["umount", mnt], check=False)
-        else:
-            ui.say(f"not mounted: {mnt}")
-    if m:
-        ui.write_file("/etc/fstab", remove_managed_block(fstab, "fpolicy-av scan$ mounts"),
-                      0o644, show="diff")
-    for mnt in mounts:
-        if os.path.isdir(mnt) and not os.path.ismount(mnt) and not os.listdir(mnt):
-            ui.remove_path(mnt)
-    ui.section("Files")
-    ui.remove_path(OPT_DIR)
-    for path in (CONF, CRED_DIR, ANSWERS, ONTAP_TXT):
-        ui.remove_path(path)
-    for path in glob.glob(CONF + ".fpav-backup-*"):
-        ui.remove_path(path)
-    if os.path.isdir(CONF_DIR) and not os.listdir(CONF_DIR):
-        ui.remove_path(CONF_DIR)
-    elif os.path.isdir(CONF_DIR):
-        ui.note(f"{CONF_DIR} kept: it still holds {', '.join(os.listdir(CONF_DIR))}")
-    if not keep_logs:
-        ui.remove_path(LOG_DIR)
-    if os.path.exists(APT_PROXY_CONF):
-        ui.remove_path(APT_PROXY_CONF)
-    if revert_clamd:
-        ui.section("clamd")
-        for d in CLAMD_DROPINS:
-            ui.remove_path(d)
-        ui.remove_path(LAB_SIG)
-        if os.path.exists(APPARMOR_LOCAL):
-            cur = read_text(APPARMOR_LOCAL)
-            ui.write_file(APPARMOR_LOCAL, remove_managed_block(cur, "fpolicy-av scan$ mounts"),
-                          0o644, show="diff")
-            if shutil.which("apparmor_parser"):
-                ui.run(["apparmor_parser", "-r", APPARMOR_PROFILE], check=False)
-        ui.run(["systemctl", "daemon-reload"], check=False)
-        ui.note(f"clamd.conf keeps the tuned settings; backups are next to it "
-                f"({CLAMD_CONF}.fpav-backup-*).")
+    uninstall_service(ui)
+    uninstall_mounts(ui, mounts, fstab, in_fstab)
+    uninstall_files(ui, keep_logs)
+    if revert_backend:
+        backend.uninstall(ui)
     if remove_user:
         ui.section("User")
         ui.run(["userdel", "--remove", SVC_USER], check=False)
@@ -1953,7 +1317,8 @@ def uninstall(ui):
 # ================================================================== MAIN ====
 def main():
     ap = argparse.ArgumentParser(
-        description="Install the Linux FPolicy AV scanner (ClamAV + fpolicy_av_linux.py).",
+        description="Install the Linux FPolicy AV scanner (antivirus backend + "
+                    "fpolicy_av_linux.py).",
         formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("Usage")[1]
         if "Usage" in __doc__ else None)
     ap.add_argument("--dry-run", action="store_true",
@@ -1979,7 +1344,8 @@ def main():
 
     ui.banner(f"Linux FPolicy AV scanner - {WIZARD}.py {WIZARD_VERSION}"
               + ("   [DRY RUN]" if args.dry_run else ""),
-              "ClamAV + read-only scan$ mounts + fpolicy_av_linux.py as the fpolicy-av service.\n"
+              "Antivirus backend + read-only scan$ mounts + fpolicy_av_linux.py as the "
+              "fpolicy-av service.\n"
               f"Install log: {ui.log_path}\n"
               "Lab tool, not a NetApp-supported antivirus integration.")
     answers_path = args.answers or (ANSWERS if os.path.exists(ANSWERS) else None)
@@ -1996,7 +1362,7 @@ def main():
     facts = preflight(ui, args)
     plan = collect(ui, facts, prev)
     summary(ui, plan, facts)
-    steps = STEPS
+    steps = install_steps(backend_of(plan))
     ui.emit("")
     if not ui.ask_yes(f"Run the {len(steps)} install steps"
                       + (" in dry-run mode" if ui.dry_run else "") + " now?", True):

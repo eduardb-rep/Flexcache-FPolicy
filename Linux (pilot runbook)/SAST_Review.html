@@ -1,0 +1,473 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scanner Kit SAST Review</title>
+<style>
+:root{
+  --bg:#f7f8fa; --panel:#ffffff; --ink:#1d232b; --muted:#5b6673; --line:#dde2e8;
+  --accent:#0a66c2; --accent-soft:#e8f1fb; --ok:#1d7a46; --ok-soft:#e6f4ec;
+  --warn:#9a5b00; --warn-soft:#fdf1df; --ack:#5a4bb0; --ack-soft:#eeebfa;
+  --code:#f1f3f6; --shadow:0 1px 2px rgba(16,24,40,.06);
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#12161b; --panel:#1a2027; --ink:#e6eaef; --muted:#9aa5b1; --line:#2c343e;
+    --accent:#5aa9f5; --accent-soft:#16283b; --ok:#57c38a; --ok-soft:#14291e;
+    --warn:#f0b35a; --warn-soft:#2e2414; --ack:#a99cf2; --ack-soft:#231f3b;
+    --code:#222a33; --shadow:none;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#12161b; --panel:#1a2027; --ink:#e6eaef; --muted:#9aa5b1; --line:#2c343e;
+  --accent:#5aa9f5; --accent-soft:#16283b; --ok:#57c38a; --ok-soft:#14291e;
+  --warn:#f0b35a; --warn-soft:#2e2414; --ack:#a99cf2; --ack-soft:#231f3b;
+  --code:#222a33; --shadow:none;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);
+  font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif}
+.wrap{max-width:1180px;margin:0 auto;padding:28px 16px 60px}
+header h1{font-size:26px;line-height:1.25;margin:0 0 6px}
+header .sub{color:var(--muted);margin:0 0 18px}
+h2{font-size:20px;margin:36px 0 10px;padding-top:6px;border-top:1px solid var(--line)}
+h3{font-size:16px;margin:22px 0 8px}
+p{margin:8px 0}
+a{color:var(--accent)}
+code,kbd{font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;font-size:.88em;
+  background:var(--code);padding:1px 5px;border-radius:4px}
+nav.toc{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 16px;
+  box-shadow:var(--shadow);margin:0 0 8px}
+nav.toc ol{margin:4px 0;padding-left:20px;columns:2;column-gap:28px}
+nav.toc li{margin:2px 0;break-inside:avoid}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin:14px 0}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;box-shadow:var(--shadow)}
+.card .k{color:var(--muted);font-size:12.5px;text-transform:uppercase;letter-spacing:.04em}
+.card .v{font-size:20px;font-weight:650;margin-top:2px}
+.card .v small{font-size:13px;font-weight:500;color:var(--muted)}
+.card .arrow{color:var(--muted);font-weight:400}
+.note{background:var(--accent-soft);border-left:4px solid var(--accent);padding:10px 14px;border-radius:6px;margin:12px 0}
+.note.warn{background:var(--warn-soft);border-left-color:var(--warn)}
+.tablewrap{overflow-x:auto;background:var(--panel);border:1px solid var(--line);border-radius:10px;box-shadow:var(--shadow);margin:10px 0}
+table{border-collapse:collapse;width:100%;min-width:760px}
+th,td{text-align:left;vertical-align:top;padding:9px 11px;border-bottom:1px solid var(--line)}
+th{font-size:12.5px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);background:var(--panel);position:sticky;top:0}
+tr:last-child td{border-bottom:0}
+td.loc{white-space:nowrap}
+td.loc code{white-space:nowrap}
+.pill{display:inline-block;font-size:12px;font-weight:650;padding:2px 8px;border-radius:999px;white-space:nowrap}
+.pill.safe{background:var(--ok-soft);color:var(--ok)}
+.pill.fixed{background:var(--accent-soft);color:var(--accent)}
+.pill.ack{background:var(--ack-soft);color:var(--ack)}
+.pill.opt{background:var(--warn-soft);color:var(--warn)}
+.rule{color:var(--muted);font-size:13px}
+.comment{background:var(--code);border-radius:6px;padding:8px 10px;font-size:13.5px;margin-top:6px;position:relative}
+.copy{margin-top:6px;font:inherit;font-size:12.5px;padding:3px 10px;border:1px solid var(--line);
+  background:var(--panel);color:var(--ink);border-radius:6px;cursor:pointer}
+.copy:hover{border-color:var(--accent);color:var(--accent)}
+ol.steps{padding-left:22px}
+ol.steps li{margin:8px 0}
+.small{font-size:13px;color:var(--muted)}
+footer{margin-top:40px;color:var(--muted);font-size:13px;border-top:1px solid var(--line);padding-top:14px}
+.theme{float:right;font:inherit;font-size:12.5px;padding:4px 10px;border:1px solid var(--line);background:var(--panel);
+  color:var(--ink);border-radius:6px;cursor:pointer}
+@media (max-width:640px){
+  header h1{font-size:21px}
+  nav.toc ol{columns:1}
+  .theme{float:none;margin-bottom:10px}
+}
+@media print{
+  .copy,.theme{display:none}
+  body{background:#fff}
+  .tablewrap{overflow:visible;box-shadow:none}
+  table{min-width:0}
+  th{position:static}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <button class="theme" type="button" onclick="toggleTheme()">Light / dark</button>
+  <h1>Linux scanner kit 4.0: static analysis (SAST) review</h1>
+  <p class="sub">FlexCache antivirus pilot with ONTAP FPolicy and ClamAV &middot; for the security and code-review teams</p>
+</header>
+
+<p>Your SonarQube analysis of the Linux scanner kit (version 2.0) passed its quality gate with no bugs and no
+vulnerabilities. It reported 54 code smells, 11 security hotspots that nobody had reviewed yet, 24.9% duplicated
+code and 0% test coverage. Version 2.1 of the kit fixed what could be fixed in the code without changing how the
+scanner works. Version 4.0, in the <code>linux-scanner-kit</code> folder next to this page, keeps those fixes and adds
+third-party scanning engines (ICAP, a REST API, or a vendor SDK plugin, with a Trend Vision One preset).
+Line numbers on this page are for 4.0. Section 4b covers the review points of the new engine code.</p>
+<p>This page lists what changed, then the findings that remain by design. For each of those it gives the status to
+set in SonarQube and a comment you can paste. Where the fix is a setting (a file permission, a listen address),
+it says in which <code>.py</code> file and on which line to change it.</p>
+
+<div class="cards" aria-label="Results, version 2.0 to 4.0">
+  <div class="card"><div class="k">Bugs / vulnerabilities</div><div class="v">0 / 0 <span class="arrow">&rarr;</span> 0 / 0</div></div>
+  <div class="card"><div class="k">Code smells</div><div class="v">54 <span class="arrow">&rarr;</span> 0 <small>expected</small></div></div>
+  <div class="card"><div class="k">Security hotspots</div><div class="v">11 <span class="arrow">&rarr;</span> 2&ndash;5 <small>to review</small></div></div>
+  <div class="card"><div class="k">Duplicated code</div><div class="v">24.9% <span class="arrow">&rarr;</span> ~1%</div></div>
+  <div class="card"><div class="k">Functions over complexity 15</div><div class="v">32 <span class="arrow">&rarr;</span> 0</div></div>
+  <div class="card"><div class="k">Coverage</div><div class="v">0% <small>unchanged, see 5</small></div></div>
+</div>
+<p class="small">The 4.0 figures come from tools that compute the same measures as SonarQube (a cognitive-complexity
+calculator that gives the same scores SonarQube gave version 2.0, pyflakes, Bandit and a duplicated-block count).
+Your re-scan is the reference. Your export showed 31 of the 54 code smells and only the number of hotspots, not the
+hotspots themselves, so section 3 covers every place where SonarQube's Python hotspot rules can match in 4.0.</p>
+
+<nav class="toc" aria-label="Contents">
+  <strong>Contents</strong>
+  <ol>
+    <li><a href="#todo">What to do</a></li>
+    <li><a href="#fixed">Fixed in 2.1 (no action)</a></li>
+    <li><a href="#safe">Hotspots to mark as Safe</a></li>
+    <li><a href="#ack">Design points to acknowledge</a></li>
+    <li><a href="#smells">Code smells and metrics</a></li>
+    <li><a href="#perms">File permissions, and where to change them</a></li>
+    <li><a href="#engines">Third-party engine code (4.0)</a></li>
+    <li><a href="#verify">How 2.1 to 4.0 were checked</a></li>
+    <li><a href="#scope">Scope</a></li>
+  </ol>
+</nav>
+
+<!-- ============================================================ 1 -->
+<h2 id="todo">1. What to do</h2>
+<ol class="steps">
+  <li><strong>Use the 4.0 kit.</strong> Replace the earlier <code>linux-scanner-kit</code> folder with the one next to
+    this page and copy the <em>whole</em> folder to each host (<code>fpav_common.py</code>, <code>fpav_engines.py</code>,
+    <code>av_backends/</code> and <code>engines/</code> must stay next to the wizards). Check the files with
+    <code>sha256sum -c SHA256SUMS.txt</code>. With ClamAV, the steps, the files written and the scanner's decisions
+    are the same as in 2.0; the only new question is the antivirus engine. Hosts installed earlier can run the 4.0
+    wizard again with their saved answers (<code>--answers</code>): they get ClamAV.</li>
+  <li><strong>Re-scan.</strong> Run <code>sonar-scanner</code> from the kit folder. The included
+    <code>sonar-project.properties</code> analyses <code>tests/</code> as test code, so test data (sample IP
+    addresses, a test password value) is no longer reported as if it were product code.</li>
+  <li><strong>Review the remaining hotspots</strong> (SonarQube &rarr; <em>Security Hotspots</em> &rarr; select the
+    hotspot &rarr; <em>Review</em>). Set the status shown in <a href="#safe">section 3</a> and paste the comment
+    next to it. Some rules depend on the SonarQube version, so you may see only part of the list.</li>
+  <li><strong>Decide on the design points</strong> in <a href="#ack">section 4</a>. If SonarQube raises them, set
+    them to <em>Acknowledged</em>. Otherwise record the decision in your security review.</li>
+  <li><strong>Coverage.</strong> If your quality gate has a coverage condition, read <a href="#smells">section 5</a>:
+    the kit has an end-to-end test, not unit tests, so coverage stays low.</li>
+  <li><strong>Optional tightening.</strong> <a href="#perms">Section 6</a> lists every permission the kit sets, with the
+    file and line to change.</li>
+</ol>
+
+<!-- ============================================================ 2 -->
+<h2 id="fixed">2. Fixed in 2.1 (no action)</h2>
+<p>These findings should disappear on the re-scan. If one is still listed, set it to <span class="pill fixed">Fixed</span>.</p>
+<div class="tablewrap"><table>
+<thead><tr><th>Finding in 2.0</th><th>Where it was (2.0)</th><th>What 2.1 and later do</th><th>Where it is now (4.0)</th></tr></thead>
+<tbody>
+<tr><td>Commands run through a shell (<code>shell=True</code> when the command was a string)<div class="rule">Hotspot, OS command execution with a shell (typically python:S4721); Bandit B602</div></td>
+  <td class="loc"><code>setup_scanner.py:345, 387</code><br><code>setup_cache.py:334, 376</code></td>
+  <td>Every command is an argument list run with <code>shell=False</code>. The command runner exists once, in the shared module.</td>
+  <td class="loc"><code>fpav_common.py:313</code> (<code>UI.run</code>)<br><code>fpav_common.py:385</code> (<code>UI.probe</code>)</td></tr>
+<tr><td>A shell pipeline after a failed mount: <code>dmesg | grep -i cifs | tail -n 12</code></td>
+  <td class="loc"><code>setup_scanner.py:1456</code></td>
+  <td>Runs <code>dmesg</code> alone and keeps the last 12 lines that mention cifs, in Python.</td>
+  <td class="loc"><code>setup_scanner.py:746</code> (<code>show_kernel_cifs_messages</code>)</td></tr>
+<tr><td>Installed server readable and executable by every user (<code>0755</code>)<div class="rule">Hotspot, loose POSIX file permissions (python:S2612); Bandit B103</div></td>
+  <td class="loc"><code>setup_scanner.py:1582</code></td>
+  <td><code>/opt/fpolicy-av/fpolicy_av_linux.py</code> is installed <code>0750</code>, owner <code>root:fpolicy-av</code>: root and the service account only.</td>
+  <td class="loc"><code>setup_scanner.py:71</code> (<code>SERVER_MODE</code>), applied at <code>:925-926</code></td></tr>
+<tr><td>Test-scan directory opened to every user (<code>0755</code>)<div class="rule">Hotspot, python:S2612; Bandit B103</div></td>
+  <td class="loc"><code>setup_scanner.py:1345</code></td>
+  <td>The directory stays private (<code>0700</code>, from <code>mkdtemp</code>). clamd never needs it: with fdpass it receives the open file, and with INSTREAM it receives the bytes.</td>
+  <td class="loc"><code>av_backends/clamav.py:241</code> (<code>test_clamd_scans</code>)</td></tr>
+<tr><td>Dry-run transcript written to a fixed file name in the shared <code>/tmp</code><div class="rule">Hotspot, publicly writable directories (python:S5443)</div></td>
+  <td class="loc"><code>setup_scanner.py:156</code><br><code>setup_cache.py:145</code></td>
+  <td>A dry run creates a new private directory (<code>tempfile.mkdtemp</code>, mode <code>0700</code>) for its transcript and prints the path.</td>
+  <td class="loc"><code>fpav_common.py:97</code> (<code>UI.open_log</code>)</td></tr>
+<tr><td>The same 550 lines in both wizards (24.9% duplicated code)</td>
+  <td class="loc"><code>setup_scanner.py</code><br><code>setup_cache.py</code></td>
+  <td>The shared code lives once, in <code>fpav_common.py</code>: output, prompts, command runner, file writes, validators, step runner and preflight rows.</td>
+  <td class="loc"><code>fpav_common.py</code></td></tr>
+</tbody></table></div>
+
+<!-- ============================================================ 3 -->
+<h2 id="safe">3. Hotspots to mark as Safe</h2>
+<p>These remain on purpose. The code is right as it is, and changing it would break a feature or make no difference
+to security. Line numbers are for version 4.0.</p>
+<div class="tablewrap"><table>
+<thead><tr><th>#</th><th>Where (4.0)</th><th>What SonarQube flags</th><th>Why it is safe here</th><th>Status and comment</th></tr></thead>
+<tbody>
+<tr><td>S1</td>
+  <td class="loc"><code>fpav_common.py:30</code><br><code>IMDS_BASE_URL</code>, used by <code>ec2_metadata()</code></td>
+  <td>A clear-text <code>http://</code> URL, and the hard-coded IP address <code>169.254.169.254</code>.<div class="rule">python:S5332, python:S1313</div></td>
+  <td>This is the EC2 instance metadata service. AWS serves it only over HTTP, on this link-local address, which only the instance itself can reach. The wizard uses IMDSv2 (session token), a 1-second timeout and no proxy. It only reads non-secret facts (instance ID and type, zone, VPC, subnet, security groups) and shows them in the preflight. Off EC2, the call fails and the wizard goes on.</td>
+  <td><span class="pill safe">Safe</span>
+    <div class="comment">EC2 instance metadata service (IMDSv2). AWS serves it only over HTTP on the link-local address 169.254.169.254, reachable only from the instance itself. Token-based, 1 s timeout, no proxy; reads non-secret instance facts for the preflight display only.</div>
+    <button class="copy" type="button">Copy comment</button></td></tr>
+<tr><td>S2</td>
+  <td class="loc"><code>fpav_common.py:33</code><br><code>ROUTE_PROBE_ADDRESS</code>, used by <code>primary_ip()</code></td>
+  <td>The hard-coded IP address <code>10.255.255.255</code>.<div class="rule">python:S1313</div></td>
+  <td>The address is never contacted. Connecting a UDP socket sends no packet: it only makes the kernel choose the source address of the default route. That address is the host's primary IP, which the wizard offers as the default answer to "this host's IP address".</td>
+  <td><span class="pill safe">Safe</span>
+    <div class="comment">Not a destination: connect() on a UDP socket sends no packet; it only asks the kernel which source address the default route uses (the host's primary IP), offered as a default answer.</div>
+    <button class="copy" type="button">Copy comment</button></td></tr>
+<tr><td>S3</td>
+  <td class="loc"><code>setup_scanner.py:946</code> (<code>systemd-escape</code>)<br><code>setup_cache.py:106</code> (<code>apt-cache</code>)</td>
+  <td>Commands found through <code>PATH</code> rather than by full path.<div class="rule">python:S4036; Bandit B607</div></td>
+  <td>The wizards run as root through <code>sudo</code>, which replaces <code>PATH</code> with its fixed <code>secure_path</code> (<code>/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin</code> on Ubuntu). The commands are standard Ubuntu tools. Only root can write to those directories, so whoever could plant a command there is already root.</td>
+  <td><span class="pill safe">Safe</span>
+    <div class="comment">Runs as root via sudo, whose secure_path replaces PATH with root-owned system directories; standard Ubuntu tools (systemd-escape, apt-cache). Planting a binary there already requires root.</div>
+    <button class="copy" type="button">Copy comment</button></td></tr>
+<tr><td>S4</td>
+  <td class="loc"><code>fpav_common.py:313</code> (<code>UI.run</code>)<br><code>fpav_common.py:385</code> (<code>UI.probe</code>)</td>
+  <td>Only on SonarQube versions that flag every OS command execution: a process started with arguments that are not constants.<div class="rule">OS command execution rules; Bandit B603 (low)</div></td>
+  <td>This is the wizards' command runner. It runs argument lists with <code>shell=False</code>, so no shell parses the values. The commands come from the wizard code. The values in them (paths, share names, host names, ports) come from the person running the wizard as root, and are checked by strict validators before use. Passwords are never on a command line: they go to root-only files or environment variables.</td>
+  <td><span class="pill safe">Safe</span>
+    <div class="comment">Wizard command runner: fixed argument lists, shell=False (no shell parsing). Values come from the root operator's answers and pass strict validators (host, port, path, share name). Secrets never appear on command lines (root-only files / environment).</div>
+    <button class="copy" type="button">Copy comment</button></td></tr>
+<tr><td>S5</td>
+  <td class="loc"><code>setup_scanner.py:686</code> (<code>step_creds</code>)</td>
+  <td>Text that looks like a hard-coded credential (<code>password=</code>).<div class="rule">python:S2068</div></td>
+  <td>This writes the <code>mount.cifs</code> credentials file for the <code>scan$</code> service account, using the password the operator typed (or set in an environment variable for unattended runs). Nothing is hard-coded. The file is <code>/etc/fpolicy-av/creds/&lt;svm&gt;.cred</code>, mode <code>0600</code> root, in a <code>0700</code> root directory. This is the mechanism <code>mount.cifs</code> provides so the password stays off the command line.</td>
+  <td><span class="pill safe">Safe</span>
+    <div class="comment">Not a hard-coded secret: writes the operator-supplied scan$ password to the mount.cifs credentials file (/etc/fpolicy-av/creds/*.cred, 0600 root, directory 0700), so it never appears on a command line.</div>
+    <button class="copy" type="button">Copy comment</button></td></tr>
+<tr><td>S6</td>
+  <td class="loc"><code>fpav_common.py:101</code>, <code>av_backends/clamav.py:245</code>, <code>av_backends/third_party.py:201</code>, <code>setup_scanner.py:834</code>, <code>fpolicy_av_linux.py:973, 1033</code></td>
+  <td>Temporary files and directories.<div class="rule">python:S5443</div></td>
+  <td>All of them are created with <code>tempfile.mkdtemp</code> or <code>tempfile.mkstemp</code>. These are the secure Python interfaces: random names, private permissions, created atomically. They hold only a dry-run transcript, the EICAR / clean test files, and a copy of the new fstab lines for a syntax check. Each is removed after use, except the dry-run transcript.</td>
+  <td><span class="pill safe">Safe</span>
+    <div class="comment">Created with tempfile.mkdtemp / mkstemp (random name, private mode, atomic creation). Holds only test files, a dry-run transcript or an fstab syntax-check copy; removed after use except the dry-run log.</div>
+    <button class="copy" type="button">Copy comment</button></td></tr>
+<tr><td>S7</td>
+  <td class="loc"><code>setup_cache.py:414, 420</code> (<code>latest_valkey</code>)<br><code>fpav_engines.py:364</code> (HTTP engine)</td>
+  <td>URL opened from code.<div class="rule">Bandit B310 (SonarQube does not usually flag this)</div></td>
+  <td><code>setup_cache.py</code>: two fixed <code>https://</code> addresses on GitHub, used only to propose the latest Valkey release number when Valkey is built from source on Ubuntu 22.04. If both calls fail, the wizard proposes a version number from the code. <code>fpav_engines.py</code>: the HTTP engine opens only the URL configured in <code>scanner.conf</code> by root, and refuses any scheme other than <code>https://</code> or <code>http://</code>. TLS certificates are always verified.</td>
+  <td><span class="pill safe">Safe</span>
+    <div class="comment">setup_cache.py: fixed https:// GitHub URLs, only to propose a Valkey release number. fpav_engines.py: the scan API URL from the root-owned scanner.conf; only http(s) schemes are accepted (checked at start-up) and TLS certificates are always verified.</div>
+    <button class="copy" type="button">Copy comment</button></td></tr>
+<tr><td>S8</td>
+  <td class="loc"><code>tests/test_server.py:129, 302, 346-351</code></td>
+  <td>Sample IP addresses and a password value in the test.<div class="rule">python:S1313, python:S2068</div></td>
+  <td>Test data. The addresses check the <code>allowed_clients</code> filter and are never contacted. <code>ab%cd%%ef</code> checks that a <code>%</code> in a configuration value is read correctly; it is not a password for anything. With the included <code>sonar-project.properties</code>, <code>tests/</code> is analysed as test code and these are usually not raised.</td>
+  <td><span class="pill safe">Safe</span>
+    <div class="comment">Test data only: sample addresses for the allowed_clients filter check (never contacted) and a dummy value testing '%' handling in the config parser; not a credential.</div>
+    <button class="copy" type="button">Copy comment</button></td></tr>
+</tbody></table></div>
+
+<!-- ============================================================ 4 -->
+<h2 id="ack">4. Design points to acknowledge</h2>
+<p>These are decisions to make for your deployment, not defects in the code. If SonarQube raises one as a hotspot, set it
+to <span class="pill ack">Acknowledged</span>. Otherwise record the decision in your review.</p>
+<div class="tablewrap"><table>
+<thead><tr><th>#</th><th>Point</th><th>Why it is like this</th><th>What you can do</th></tr></thead>
+<tbody>
+<tr><td>A1</td>
+  <td><strong>The scanner listens on every interface</strong> by default (<code>bind = 0.0.0.0</code>, TCP 9898).
+    <div class="rule">Bandit B104; <code>fpolicy_av_linux.py:518</code>, <code>setup_scanner.py:453</code></div></td>
+  <td>ONTAP opens the FPolicy connection from the SVM data LIFs, so the scanner has to accept connections from the network. Loopback is always accepted for the local self-test.</td>
+  <td>Restrict who can connect, in up to three layers: the EC2 security group (inbound TCP 9898 from the data LIF addresses only), <code>allowed_clients</code> in <code>/etc/fpolicy-av/scanner.conf</code> (the wizard asks for it), and a specific <code>bind</code> address (also asked).
+    <div class="comment">Listening on all interfaces is required: ONTAP connects from the SVM data LIFs. Restricted by the security group (TCP 9898 from the LIFs only) and by allowed_clients in scanner.conf.</div>
+    <button class="copy" type="button">Copy comment</button></td></tr>
+<tr><td>A2</td>
+  <td><strong>Shared-cache traffic is not encrypted</strong> (Redis/Valkey protocol on TCP 6379, Sentinel 26379).</td>
+  <td>The cache holds verdicts only: file path, size, modification time, signature version and clean / infected. No file content and no credentials. The nodes are in the same VPC, the security groups limit access to the scanners and cache nodes, and a password is required (<code>requirepass</code>). The scanner's cache use is fail-soft: if the cache is down, each scanner keeps its own verdicts.</td>
+  <td>Keep the cache security group limited to the scanners and the other cache nodes, and always set a cache password. TLS between scanners and cache is a possible later addition (Valkey and Redis 6+ support it); it is not part of this pilot.
+    <div class="comment">Accepted for the pilot: verdict metadata only (no file content or credentials), password-protected, same VPC, security group limited to scanners and cache nodes; the scanner's use of the cache is fail-soft. TLS can be added later.</div>
+    <button class="copy" type="button">Copy comment</button></td></tr>
+<tr><td>A3</td>
+  <td><strong>Valkey source build:</strong> the source archive is downloaded over HTTPS from GitHub, and its checksum is not checked.
+    <div class="rule"><code>setup_cache.py:505</code> (<code>build_valkey</code>)</div></td>
+  <td>This only happens when you choose Valkey on Ubuntu 22.04, which has no Valkey package. HTTPS authenticates GitHub and protects the download in transit.</td>
+  <td>Prefer the packaged engines: Redis on Ubuntu 22.04, or Valkey on Ubuntu 24.04. Both get Ubuntu security updates. If you need the source build, check the release archive against the Valkey project's published checksums before running the wizard, or build it in your own pipeline.</td></tr>
+<tr><td>A4</td>
+  <td><strong>Fail-open is the default</strong> (<code>fail_mode = open</code>).</td>
+  <td>When the scanner can't decide (clamd down, scan past the deadline, file unreadable), it allows the open, so users are not blocked by a scanner outage. It always logs the case as <em>undecided</em>.</td>
+  <td>For mandatory screening, answer <em>yes</em> to "Fail closed" in the wizard, and use <code>-is-mandatory true</code> on the ONTAP policy. The wizard prints the matching ONTAP command.</td></tr>
+</tbody></table></div>
+
+<!-- ============================================================ 4b -->
+<h2 id="engines">4b. Third-party engine code (4.0)</h2>
+<p>Kit 4.0 adds <code>fpav_engines.py</code> (the server's ICAP, HTTP and plugin clients), the wizard modules in
+<code>av_backends/</code> and the plugins in <code>engines/</code>. These are the points a security review usually asks about:</p>
+<div class="tablewrap"><table>
+<thead><tr><th>#</th><th>Point</th><th>Where (4.0)</th><th>What the code does</th><th>Status and comment</th></tr></thead>
+<tbody>
+<tr><td>E1</td><td><strong>TLS to the engine</strong></td>
+  <td class="loc"><code>fpav_engines.py:56</code> (<code>tls_context</code>)</td>
+  <td>ICAP over TLS and HTTPS always verify the server certificate and host name, and there is no option to turn
+    verification off. A private CA or a lab engine's self-signed certificate is trusted with <code>ca_file</code>.</td>
+  <td><span class="pill fixed">By design</span> Nothing to mark: SonarQube's certificate-validation rules have nothing to report.</td></tr>
+<tr><td>E2</td><td><strong>Plain ICAP or <code>http://</code> allowed</strong></td>
+  <td class="loc"><code>scanner.conf</code> <code>[icap] tls</code>, <code>[http] url</code></td>
+  <td>An operator may configure an engine without TLS, because some ICAP servers don't offer it. <code>--check</code> then
+    reports that file contents cross the network unencrypted.</td>
+  <td><span class="pill ack">Acknowledged</span>
+    <div class="comment">Clear-text engine connections are an explicit configuration choice, reported by --check; use tls = yes (ICAP) or an https:// URL (HTTP) outside an isolated network.</div>
+    <button class="copy" type="button">Copy comment</button></td></tr>
+<tr><td>E3</td><td><strong>Plugin code runs in the server</strong></td>
+  <td class="loc"><code>fpav_engines.py:467</code> (<code>exec_module</code>), <code>:481</code> (<code>_check_file</code>)</td>
+  <td>The plugin named in the root-owned <code>scanner.conf</code> is loaded as Python code and runs as the unprivileged
+    service account. The server refuses a plugin file that group or others can write, or that belongs to anyone
+    but root (or the service account itself). The wizard installs the kit's plugins as root:fpolicy-av, mode 0640.</td>
+  <td><span class="pill safe">Safe</span>
+    <div class="comment">The plugin path comes from root-owned configuration; the file must be owned by root and not writable by group or others (checked before loading); it runs as the unprivileged service account under the hardened systemd unit.</div>
+    <button class="copy" type="button">Copy comment</button></td></tr>
+<tr><td>E4</td><td><strong>API keys</strong></td>
+  <td class="loc"><code>av_backends/third_party.py:164</code>, <code>fpav_engines.py:345</code></td>
+  <td>An HTTP or Vision One API key is typed with hidden input, or read from <code>FPAV_ENGINE_SECRET</code> for
+    unattended runs. It is written only to <code>/etc/fpolicy-av/engine.secret</code> (mode 0640, root:fpolicy-av),
+    never to <code>scanner.conf</code>, the answers file or the logs.</td>
+  <td><span class="pill safe">Safe</span>
+    <div class="comment">Not a hard-coded secret: the operator's API key is stored only in /etc/fpolicy-av/engine.secret (0640 root:fpolicy-av) and read at start-up; it is masked in all output and never saved in the answers file.</div>
+    <button class="copy" type="button">Copy comment</button></td></tr>
+<tr><td>E5</td><td><strong>Vision One SDK from PyPI</strong></td>
+  <td class="loc"><code>av_backends/trendmicro.py:87</code></td>
+  <td>With the <code>trendmicro</code> engine, and only if the operator agrees, the wizard runs
+    <code>pip install visionone-filesecurity</code> into <code>/opt/fpolicy-av/venv</code>, over HTTPS from PyPI.</td>
+  <td><span class="pill ack">Acknowledged</span>
+    <div class="comment">Optional, operator-approved install of the vendor's SDK from PyPI into a dedicated virtual environment; pin or mirror the package if your policy requires it.</div>
+    <button class="copy" type="button">Copy comment</button></td></tr>
+<tr><td>E6</td><td><strong>File content sent to the engine</strong></td>
+  <td class="loc"><code>fpav_engines.py</code></td>
+  <td>ICAP and HTTP engines receive each scanned file's content, and the Vision One SDK sends it to Trend's cloud. The
+    content is streamed from the read-only <code>scan$</code> mount, never written to disk.</td>
+  <td><span class="pill ack">Acknowledged</span> A data-handling decision: check it against your policy.</td></tr>
+</tbody></table></div>
+
+<!-- ============================================================ 5 -->
+<h2 id="smells">5. Code smells and metrics</h2>
+<div class="tablewrap"><table>
+<thead><tr><th>SonarQube rule</th><th>2.0</th><th>2.1 to 4.0</th><th>What was done</th></tr></thead>
+<tbody>
+<tr><td>Cognitive Complexity of functions should not be too high <span class="rule">(python:S3776, limit 15)</span></td>
+  <td>32 functions</td><td>0</td>
+  <td>Long functions were split into smaller named functions: the install steps, preflight, questions, uninstall, the screen-request handler, <code>--check</code>, <code>--selftest</code> and the test's <code>main</code>. The highest score in 2.1 is 15.</td></tr>
+<tr><td>String literals should not be duplicated <span class="rule">(python:S1192)</span></td>
+  <td>5 shown in the export, more in the rest</td><td>0 expected</td>
+  <td>Constants: <code>ALLOW_TAG</code> / <code>DENY_TAG</code> (server log), <code>SERVER_NAME</code>, <code>FSTAB</code>, <code>MOUNTS_BLOCK</code>, <code>CLAMD_SERVICE</code>, <code>VALKEY_DIR</code>, <code>NO_AUTH_WARNING</code>, test paths, and others.</td></tr>
+<tr><td>Conditional expressions should not be nested <span class="rule">(python:S3358)</span></td>
+  <td>4</td><td>0</td><td>Replaced by the helper <code>status_word()</code> in <code>fpav_common.py</code>.</td></tr>
+<tr><td>Unused local variables should be removed <span class="rule">(python:S1481)</span></td>
+  <td>8</td><td>0</td><td>Replaced with <code>_</code>.</td></tr>
+<tr><td>Regular expressions should be concise <span class="rule">(python:S6353)</span></td>
+  <td>1</td><td>0</td><td><code>[0-9]</code> became <code>\d</code> (<code>setup_cache.py:422</code>).</td></tr>
+<tr><td>Duplicated lines density</td><td>24.9%</td><td>~1%</td><td>Shared module <code>fpav_common.py</code> (section 2).</td></tr>
+<tr><td>Coverage</td><td>0%</td><td>0% unless you import a report</td>
+  <td><span class="pill ack">Acknowledge</span> The kit is tested end to end, not with unit tests: <code>tests/test_server.py</code> runs the real server against a real clamd (and Redis), with 40 checks. SonarQube only shows coverage from a report you import. <code>sonar-project.properties</code> shows how to produce one on a scanner host. It stays low because the wizards change the system and are tested with dry runs on a real host, not with unit tests.</td></tr>
+</tbody></table></div>
+<p class="small">If a code smell from another rule appears after the re-scan, it is cosmetic. Set it to <em>Accept</em>
+(<em>Won't fix</em> on older SonarQube versions) or keep it as a to-do. None of the rules in the 2.0 report affect behaviour or
+security.</p>
+
+<!-- ============================================================ 6 -->
+<h2 id="perms">6. File permissions, and where to change them</h2>
+<p>Every permission the kit sets is fixed in the code, so a review can check it once. If your policy needs stricter
+settings, these are the places to change. Keep the service account <code>fpolicy-av</code> able to read what it
+uses, or the service will not start.</p>
+<div class="tablewrap"><table>
+<thead><tr><th>Path on the host</th><th>Mode, owner</th><th>Set in (4.0)</th><th>Notes</th></tr></thead>
+<tbody>
+<tr><td><code>/opt/fpolicy-av/fpolicy_av_linux.py</code></td><td><code>0750 root:fpolicy-av</code></td>
+  <td class="loc"><code>setup_scanner.py:71</code> <code>SERVER_MODE</code></td><td>Changed in 2.1 (was <code>0755</code>).</td></tr>
+<tr><td><code>/opt/fpolicy-av/</code> (directory)</td><td><code>0755 root</code></td>
+  <td class="loc"><code>setup_scanner.py:920</code></td>
+  <td><span class="pill opt">Optional</span> To close it to other users, change the line to
+    <code>ui.mkdir(OPT_DIR, 0o750, ("root", SVC_USER))</code>. The service account still reaches the server through its group.</td></tr>
+<tr><td><code>/etc/fpolicy-av/</code></td><td><code>0750 root:fpolicy-av</code></td><td class="loc"><code>setup_scanner.py:682</code></td><td></td></tr>
+<tr><td><code>/etc/fpolicy-av/scanner.conf</code></td><td><code>0640 root:fpolicy-av</code></td><td class="loc"><code>setup_scanner.py:914</code></td><td>May hold the cache password; the service reads it.</td></tr>
+<tr><td><code>/etc/fpolicy-av/creds/</code>, <code>*.cred</code></td><td><code>0700</code> / <code>0600 root</code></td><td class="loc"><code>setup_scanner.py:683-687</code></td><td>The <code>scan$</code> password; only <code>mount.cifs</code> (root) reads it.</td></tr>
+<tr><td><code>/etc/fpolicy-av/wizard-answers.json</code></td><td><code>0600 root</code></td><td class="loc"><code>setup_scanner.py:1090</code></td><td>No passwords: they are removed before saving.</td></tr>
+<tr><td><code>/etc/fpolicy-av/ontap-commands.txt</code></td><td><code>0644 root</code></td><td class="loc"><code>setup_scanner.py:1089</code></td><td>ONTAP and security-group commands; no secrets.</td></tr>
+<tr><td><code>/var/log/fpolicy-av/</code></td><td><code>0750 fpolicy-av</code></td><td class="loc"><code>setup_scanner.py:677</code></td><td>Decision log; contains file paths and client IPs.</td></tr>
+<tr><td><code>/var/log/fpolicy-av-setup/*.log</code></td><td><code>0600</code>, directory <code>0700</code></td><td class="loc"><code>fpav_common.py:103-105</code></td><td>Install transcripts, secrets masked.</td></tr>
+<tr><td><code>/mnt/fpolicy-av/&lt;svm&gt;</code> (mounted <code>scan$</code>)</td><td>files <code>0440</code>, folders <code>0550</code>, owner <code>fpolicy-av</code>, read-only</td>
+  <td class="loc"><code>setup_scanner.py:500-503</code> <code>mount_opts</code></td><td>Only the service account (and root) can read the mounted files.</td></tr>
+<tr><td><code>redis.conf</code> / <code>valkey.conf</code> / <code>sentinel.conf</code></td><td><code>0640</code>, owner the engine user</td><td class="loc"><code>setup_cache.py:649</code> and the Sentinel step</td><td>Hold the cache password.</td></tr>
+<tr><td><code>/etc/fpolicy-av/engine.secret</code></td><td><code>0640 root:fpolicy-av</code></td><td class="loc"><code>av_backends/third_party.py:164</code></td><td>API key of an http or trendmicro engine.</td></tr>
+<tr><td><code>/opt/fpolicy-av/fpav_engines.py</code>, <code>/opt/fpolicy-av/engines/</code></td><td><code>0640</code> / <code>0750 root:fpolicy-av</code></td><td class="loc"><code>av_backends/third_party.py:50-61</code></td><td>Only with a third-party engine.</td></tr>
+<tr><td><code>/etc/fpolicy-av/cache-wizard-answers.json</code></td><td><code>0600 root</code></td><td class="loc"><code>setup_cache.py:756</code></td><td>No passwords.</td></tr>
+</tbody></table></div>
+<p class="small">Other settings to review, all asked by the wizard and stored in <code>/etc/fpolicy-av/scanner.conf</code>:
+<code>allowed_clients</code>, <code>bind</code>, <code>fail_mode</code> and the cache password. The runbook shows an example file (section 6.1) and covers the security notes (section 10).</p>
+
+<!-- ============================================================ 7 -->
+<h2 id="verify">7. How 2.1 to 4.0 were checked</h2>
+<p>The goal was the same behaviour, with cleaner code. Each check compared 2.1 with 2.0:</p>
+<ul>
+  <li><strong>End-to-end test</strong> (<code>tests/test_server.py</code>): 40 of 40 checks passed, against ClamAV 1.5.4
+    and Redis 6.0.16, with both client versions found on Ubuntu (redis-py 3.5.3 on 22.04, 4.3.4 on 24.04). It covers
+    clean, EICAR, cached, large file in the background, close and rescan, unmapped shares, path traversal, a hung
+    clamd (fail open and closed), clamd down, cache down, the shared verdict between two scanners, the
+    <code>--check</code> and <code>--selftest</code> modes, and the client filter. The scanner's decision logs from 2.0 and
+    2.1 are identical, apart from timings.</li>
+  <li><strong>Wizard dry runs</strong>: seven runs of both wizards (interactive, unattended, primary, replica, Sentinel,
+    and both uninstalls). Their full output is identical to 2.0, except the version number, where the dry-run log
+    goes, and one line that now states the server file's permissions.</li>
+  <li><strong>Step-by-step traces</strong>: every install step of both wizards was run in six scenarios, with every
+    command, file write, permission change and service action recorded. The traces match 2.0, except the intended
+    changes: the server file's owner and mode, and <code>dmesg</code> without a shell.</li>
+  <li><strong>Shared module</strong>: a side-by-side test of the 2.0 and 2.1 command runner, prompts and file writer
+    gave identical results.</li>
+  <li><strong>Static checks</strong>: all functions are at cognitive complexity 15 or less; pyflakes reports nothing;
+    all files parse as Python 3.8. Bandit no longer reports high or medium findings for <code>shell=True</code> or file
+    permissions. The remaining Bandit findings are B104 (A1), B310 (S7) and low-severity notes.</li>
+</ul>
+<p><strong>3.0 against 2.1.</strong> The ClamAV install code moved, unchanged, from <code>setup_scanner.py</code> to
+<code>av_backends/clamav.py</code>. With ClamAV chosen, the dry runs of both wizards and the step-by-step traces of all
+install steps are identical to 2.1, except the new engine question and one summary line. The end-to-end test passed
+40 of 40 checks again. The new offline test <code>tests/test_backends.py</code> (12 checks, no root needed) covers the
+engine menu, the Trend Micro error, continuing with ClamAV, quitting, and unattended runs. The static checks above
+give the same results for 3.0, including the new files.</p>
+<p><strong>4.0.</strong> With ClamAV, the dry runs and step traces match 3.0.1 except for the longer engine menu, and
+the end-to-end test passed 40 of 40 again with both Redis client versions. <code>tests/test_engines.py</code> passed
+45 of 45 checks:</p>
+<ul>
+  <li>the ICAP client against a built-in test server, and against c-icap 0.5 with its virus_scan module and ClamAV;</li>
+  <li>the HTTP engine against a built-in test API;</li>
+  <li>the plugins, including the Trend Vision One template against a stand-in for its SDK.</li>
+</ul>
+<p>The wizard's engine test step was also run against c-icap. All functions are at cognitive complexity 15 or less,
+pyflakes reports nothing, and Bandit reports no new medium or high findings outside the test code.</p>
+
+<!-- ============================================================ 8 -->
+<h2 id="scope">8. Scope</h2>
+<p>This review covers the Python files of the Linux scanner kit 4.0: <code>setup_scanner.py</code>, <code>setup_cache.py</code>,
+<code>fpav_common.py</code>, <code>fpav_engines.py</code>, <code>av_backends/</code>, <code>engines/</code>,
+<code>fpolicy_av_linux.py</code> and the tests. ClamAV, cifs-utils, Redis and Valkey are installed from the Ubuntu
+archive, and the third-party engines (ICAP services, scanning APIs, the Vision One SDK) are your vendors' products:
+none of them is part of the review. <code>CHANGELOG.md</code> in the kit summarises the changes.</p>
+<div class="note warn">The kit is a prototype for a pilot, provided as is. It is not a NetApp-supported antivirus
+integration. NetApp's supported design for FlexCache is on-access Vscan with a partner antivirus engine at the origin,
+plus scheduled on-demand scans (TR-4743).</div>
+
+<footer>Linux scanner kit 4.0 &middot; static analysis review &middot; December 2026</footer>
+</div>
+
+<script>
+(function(){
+  document.querySelectorAll('button.copy').forEach(function(btn){
+    btn.addEventListener('click', function(){
+      var c = btn.previousElementSibling;
+      while (c && !(c.classList && c.classList.contains('comment'))) { c = c.previousElementSibling; }
+      if (!c) return;
+      var text = c.textContent.trim();
+      function done(){ var t = btn.textContent; btn.textContent = 'Copied'; setTimeout(function(){ btn.textContent = t; }, 1400); }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done, function(){ fallback(text); done(); });
+      } else { fallback(text); done(); }
+    });
+  });
+  function fallback(text){
+    var ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta);
+    ta.select(); try { document.execCommand('copy'); } catch (e) {} document.body.removeChild(ta);
+  }
+})();
+function toggleTheme(){
+  var r = document.documentElement;
+  var dark = r.getAttribute('data-theme') ? r.getAttribute('data-theme') === 'dark'
+           : window.matchMedia('(prefers-color-scheme: dark)').matches;
+  r.setAttribute('data-theme', dark ? 'light' : 'dark');
+}
+</script>
+</body>
+</html>

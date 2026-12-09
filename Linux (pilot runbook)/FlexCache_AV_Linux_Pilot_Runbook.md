@@ -1,9 +1,10 @@
-# FlexCache Antivirus Scanning with ONTAP FPolicy and ClamAV - Pilot Runbook
+# FlexCache Antivirus Scanning with ONTAP FPolicy - Pilot Runbook
 
 **What this document is.** A pilot design, with installation, operating and test procedures, for scanning
 files for malware when SMB clients access data through ONTAP FlexCache volumes. Linux scanner hosts receive
-ONTAP FPolicy notifications, scan files with the open-source ClamAV engine, and tell ONTAP to allow or deny
-each open. A typical pilot uses Ubuntu instances on Amazon EC2 next to an FSx for NetApp ONTAP cache SVM.
+ONTAP FPolicy notifications, have each file scanned by an antivirus engine, and tell ONTAP to allow or deny
+each open. The engine is either the open-source ClamAV, on each scanner, or a third-party engine reached
+over ICAP, a REST API or a vendor SDK (for example Trend Vision One File Security). A typical pilot uses Ubuntu instances on Amazon EC2 next to an FSx for NetApp ONTAP cache SVM.
 
 **Status: a prototype, ready for a pilot.** Two install wizards (`setup_scanner.py`, `setup_cache.py`)
 build everything and print each step as they go. The scanner and the configurations the wizards generate
@@ -11,9 +12,20 @@ were tested in a lab against the Ubuntu 22.04 and 24.04 packages:
 
 - ClamAV 1.5.4;
 - Redis 6.0.16, including a Sentinel failover;
-- the clamd AppArmor profile.
+- the clamd AppArmor profile;
+- the ICAP client, against c-icap 0.5 with its virus_scan module and ClamAV;
+- the HTTP and plugin engines, against test servers. The Trend Vision One plugin was tested only against a
+  stand-in for its SDK.
 
 The first pilot step is an end-to-end run against your SVM.
+
+**Kit version 4.0: third-party engines.** Besides ClamAV, the scanners can use an antivirus engine that
+runs elsewhere: an ICAP service, a REST scanning API, or a vendor SDK through a small Python plugin, with a
+preset for Trend Vision One File Security (section 6.4). With ClamAV, the install is the same as in earlier
+versions. Version 3.0 added the engine choice to the wizard, and 3.0.1 fixed the Sentinel password and a
+password shown in the scanner log.
+
+**Kit version 2.1: static-analysis review.** The scripts were analysed with SonarQube and revised. No command goes through a shell, the installed server file is readable only by root and the service account, the two wizards share one module (`fpav_common.py`) instead of carrying the same code twice, and long functions were split. The questions, the steps, the files written and the scanner's decisions are the same as in version 2.0. `SAST_Review.html`, next to this document, lists the changes and the security findings to review as safe.
 
 **Not a NetApp-supported antivirus integration.** NetApp's supported antivirus design for FlexCache is:
 
@@ -51,7 +63,8 @@ allow or deny. This design uses that hook to scan files at the cache.
 2. The scanner looks the file up in its verdict cache (path, size, modification time and signature
    version). A known verdict is answered at once.
 3. Otherwise the scanner opens the file through a read-only CIFS mount of a hidden `scan$` share, which is
-   outside the FPolicy scope. It hands the open file to ClamAV over a local socket.
+   outside the FPolicy scope. It hands the open file to ClamAV over a local socket, or sends its content to
+   the configured third-party engine (section 6.4).
 4. It answers allow or deny. A denied user sees "Access denied".
 5. When a modified file is closed, the scanner allows the close at once and rescans the file in the
    background, so the next open of an infected file is denied.
@@ -61,7 +74,7 @@ allow or deny. This design uses that hook to scan files at the cache.
 | Placement | Scanner hosts on the cache's LAN or VPC, so screening never crosses the WAN |
 | Scale and availability | Several scanners listed in `-primary-servers`; ONTAP spreads the requests across them |
 | File access | Read-only `scan$` share, dedicated domain service account, mounts readable only by the service user |
-| Scanning | ClamAV `clamd` on each scanner, given an open file descriptor (fdpass): no file copies, no streaming size cap |
+| Scanning | ClamAV `clamd` on each scanner, given an open file descriptor (fdpass): no file copies, no streaming size cap. Or a third-party engine over ICAP, a REST API or an SDK plugin |
 | Response time | Files up to 100 MB (configurable) are scanned while the open waits. The scanner always answers within a deadline (default 15 s; ONTAP cancels at 20 s) |
 | Large files | Allowed at once and scanned in the background; the next open is denied if the file is infected |
 | Verdict cache | A local cache plus an optional shared Redis or Valkey cache with automatic failover (Sentinel): one scan serves every scanner and survives restarts |
@@ -79,13 +92,16 @@ allow or deny. This design uses that hook to scan files at the cache.
   shares.
 - **Scanner and cache hosts:**
   - Ubuntu 22.04 or 24.04 with systemd, and root access.
-  - 4 GB of RAM or more on scanners: the full ClamAV database needs about 1.5 GB.
+  - 4 GB of RAM or more on scanners with ClamAV: the full ClamAV database needs about 1.5 GB. With a
+    third-party engine, 2 GB is enough.
 - **Network:**
   - TCP 9898 from the SVM data LIFs to the scanners;
   - TCP 445 from the scanners to the SVM;
   - HTTPS to the ClamAV signature CDN, and HTTP/HTTPS to an Ubuntu mirror (direct, through NAT or
     through a proxy);
-  - TCP 6379 and 26379 between the scanners and the cache nodes, when a shared cache is used.
+  - TCP 6379 and 26379 between the scanners and the cache nodes, when a shared cache is used;
+  - with a third-party engine: the engine's port from the scanners (ICAP 1344 or 11344, HTTPS 443 for an
+    API or Trend Vision One), instead of the ClamAV signature CDN.
 
 ---
 
@@ -155,11 +171,11 @@ Suggested starting layout (to be validated with measured open rates during the p
 Both wizards run in four phases and print everything:
 
 1. **Preflight** (read-only): root, OS, Python, systemd, EC2 metadata (IMDSv2), CPU/RAM/disk, clock, mirror and CDN reachability, existing installation.
-2. **Questions**: grouped, with a short explanation above each one, and defaults from the previous answers.
+2. **Questions**: grouped, with a short explanation above each one, and defaults from the previous answers. The scanner wizard asks for the antivirus engine first.
 3. **Summary**: everything that will be configured, and for the scanner the `scan$` commands to run on ONTAP **before** the mount step. Then a confirmation.
 4. **Steps**: numbered. For every command the wizard prints the command line, its output, its exit code and how long it took. For every file it prints the content or a diff (secrets masked). On a failure you choose retry, skip or abort, and a result table closes the run.
 
-A full transcript goes to `/var/log/fpolicy-av-setup/<wizard>-<timestamp>.log` (mode 0600, secrets masked).
+A full transcript goes to `/var/log/fpolicy-av-setup/<wizard>-<timestamp>.log` (mode 0600, secrets masked). A `--dry-run` writes it to a new private directory under `/tmp` and prints the path.
 
 ### 6.1 `setup_scanner.py` (run as root on each scanner)
 
@@ -170,24 +186,31 @@ A full transcript goes to `/var/log/fpolicy-av-setup/<wizard>-<timestamp>.log` (
 | 3 | Installs `clamav clamav-daemon clamav-freshclam clamdscan cifs-utils keyutils python3-redis ca-certificates`; waits up to 10 minutes for the dpkg lock and keeps edited config files | Packages, versions printed |
 | 4 | Checks the `cifs` kernel module (installs `linux-modules-extra-<kernel>` if it's missing) | |
 | 5 | Creates the system user `fpolicy-av`, adds it to group `clamav` | `/var/log/fpolicy-av` (0750) |
-| 6 | Edits `clamd.conf` (shows old → new per directive): `LocalSocket`, `LocalSocketGroup clamav`, `LocalSocketMode 660`, `StreamMaxLength 100M`, `MaxFileSize/MaxScanSize 2000M`, `MaxScanTime 600000`, `MaxThreads`, `EnableVersionCommand true`, and `ConcurrentDatabaseReload false` below 4 GB RAM. Adds systemd drop-ins that clear the "database must exist" conditions, and the AppArmor local rule | `/etc/clamav/clamd.conf`, `/etc/systemd/system/clamav-daemon.{service,socket}.d/fpolicy-av.conf`, `/etc/apparmor.d/local/usr.sbin.clamd` |
-| 7 | `freshclam` (if chosen; the updater service is stopped around it) and/or the lab EICAR signature; lists the signature files | `/var/lib/clamav/*.cvd`, `lab_eicar.ndb` |
-| 8 | Restarts clamd, waits for `PING` (the full database takes 20-90 s), prints the version and memory, and scans an EICAR and a clean file through fdpass and INSTREAM | |
+| 6 | ClamAV engine (see 6.4 for the others): edits `clamd.conf` (shows old → new per directive): `LocalSocket`, `LocalSocketGroup clamav`, `LocalSocketMode 660`, `StreamMaxLength 100M`, `MaxFileSize/MaxScanSize 2000M`, `MaxScanTime 600000`, `MaxThreads`, `EnableVersionCommand true`, and `ConcurrentDatabaseReload false` below 4 GB RAM. Adds systemd drop-ins that clear the "database must exist" conditions, and the AppArmor local rule | `/etc/clamav/clamd.conf`, `/etc/systemd/system/clamav-daemon.{service,socket}.d/fpolicy-av.conf`, `/etc/apparmor.d/local/usr.sbin.clamd` |
+| 7 | ClamAV engine: `freshclam` (if chosen; the updater service is stopped around it) and/or the lab EICAR signature; lists the signature files | `/var/lib/clamav/*.cvd`, `lab_eicar.ndb` |
+| 8 | ClamAV engine: restarts clamd, waits for `PING` (the full database takes 20-90 s), prints the version and memory, and scans an EICAR and a clean file through fdpass and INSTREAM | |
 | 9 | Credentials file per SVM | `/etc/fpolicy-av/creds/<svm>.cred` (0600 root) |
 | 10 | DNS and TCP 445 to each SMB endpoint | |
 | 11 | Mounts each `scan$` read-only. Then it runs `findmnt` and a listing as `fpolicy-av`, checks each share's folder, and reads up to 20 files. If the mount fails, it explains the error code and prints the cifs kernel messages. | `/mnt/fpolicy-av/<svm>` |
 | 12 | fstab managed block (`nofail,_netdev,x-systemd.mount-timeout=30s`), a syntax check, then unmounts and remounts from fstab | `/etc/fstab` |
 | 13 | Shared cache: connects, shows the role and runs a write/read test (a warning only: the cache is fail-soft) | |
 | 14 | Writes the scanner configuration | `/etc/fpolicy-av/scanner.conf` (0640 root:fpolicy-av) |
-| 15 | Copies the server and runs its `--check` as `fpolicy-av` (including an fdpass scan of a real file on each share) | `/opt/fpolicy-av/fpolicy_av_linux.py` |
+| 15 | Copies the server and runs its `--check` as `fpolicy-av` (including an fdpass scan of a real file on each share) | `/opt/fpolicy-av/fpolicy_av_linux.py` (0750 root:fpolicy-av) |
 | 16 | Hardened unit, log rotation, start; waits until port 9898 listens and prints `ss` and `systemctl status` | `/etc/systemd/system/fpolicy-av.service`, `/etc/logrotate.d/fpolicy-av` |
 | 17 | `--selftest`: plays ONTAP (handshake and 3 screen requests) and checks the answers | |
 | 18 | ufw rules, only if ufw is already active (it is never switched on or off) | |
 | 19 | Saves the ONTAP + security-group commands and the answers, and prints the commands | `/etc/fpolicy-av/ontap-commands.txt`, `wizard-answers.json` |
 
+With a third-party engine, steps 6 to 8 are replaced by the engine's own steps: install the engine client,
+store the API key, install the Vision One SDK (Trend only), and test the engine (6.4). The service account
+then doesn't join the `clamav` group, and the service doesn't wait for clamd.
+
 Questions asked:
 
-- **Download:** proxy, freshclam, lab signature.
+- **Antivirus engine:** `clamav` (default), `icap`, `http`, `plugin` or `trendmicro` (6.4).
+- **Download:** proxy; with ClamAV also freshclam and the lab signature.
+- **Third-party engine:** its connection settings, the largest file to send, an optional version text, and an
+  API key for `http` and `trendmicro`. Any of them can be left blank and finished later.
 - **Per SVM:** SVM name; CIFS server name (as it appears in `\\NAME\share`); SMB endpoint; `scan$` name and path; mount point; SMB dialect; service account and its credentials.
 - **Per user-facing share:** its name and namespace path.
 - **Cache:** none / Valkey / Redis, direct or through Sentinel, TTL, authentication.
@@ -284,6 +307,129 @@ the SVM's data LIFs whose service policy includes `data-fpolicy-client`. To chec
 `network interface show -vserver svm1 -fields address,service-policy`. On FSx for ONTAP, run the commands as
 `fsxadmin` over SSH to the management endpoint.
 
+### 6.4 Antivirus engines
+
+The scanner wizard's first question is the antivirus engine: the program that decides whether a file is
+clean or infected. Each choice is a module in the kit's `av_backends` folder. The FPolicy server talks to
+ClamAV itself, and to the other engines through `fpav_engines.py`.
+
+| Answer | Engine | What the wizard sets up | Tested with |
+|--------|--------|-------------------------|-------------|
+| `clamav` (default) | ClamAV on each scanner, from the Ubuntu archive | Packages, `clamd`, signatures, AppArmor: steps 6 to 8 of 6.1 | ClamAV 1.5.4 (the lab) |
+| `icap` | Any antivirus engine that offers an ICAP service (RFC 3507): commercial scan engines and gateways, or c-icap with ClamAV | The connection to the ICAP server | c-icap 0.5 with its virus_scan module and ClamAV; a test ICAP server |
+| `http` | A REST scanning API: the file is uploaded, the verdict comes back as JSON | URL, upload format, API key, and where the verdict is in the JSON | A test API |
+| `plugin` | A vendor SDK, called from a small Python file in `engines/` | The plugin file and its settings | The EICAR-only example plugin |
+| `trendmicro` | Trend Vision One File Security, through its Python SDK (a plugin preset) | Region, API key, and the SDK in its own virtual environment | A stand-in for the SDK only: **test it with your Vision One account** |
+
+With a third-party engine, nothing antivirus is installed on the scanner. Steps 6 to 8 of 6.1 are replaced
+by:
+
+1. **Install the engine client:** `fpav_engines.py` and the `engines/` plugins are copied next to the server.
+2. **Store the engine secret** (`http`, `trendmicro`): the API key goes to `/etc/fpolicy-av/engine.secret`,
+   mode 0640, root:fpolicy-av. It is never written to `scanner.conf` or to the answers file.
+3. **Install the Trend Vision One SDK** (`trendmicro` only, if you agree): `pip install
+   visionone-filesecurity` in `/opt/fpolicy-av/venv`.
+4. **Test the scanning engine:** connect, then scan an EICAR and a clean test file through the engine. A
+   failure offers retry, skip or abort, as for every step.
+
+**Settings left blank.** Every engine setting can be left blank and filled in later. The wizard then
+installs the service but doesn't start it, and writes `/etc/fpolicy-av/ENGINE-SETUP.txt`: which settings are
+missing, how to check them (`--check`) and how to start the service. The file is written for every
+third-party engine, as a reference.
+
+**How the engines behave**
+
+- **Verdicts are cached as with ClamAV.** The engine's version is part of the cache key: the ICAP service's
+  ISTag, the version an HTTP `version_url` returns, or the plugin's `version()`. When the engine updates
+  and its version changes, files are rescanned. Without a version, verdicts last until their TTL, or until
+  you change `[engine] version`.
+- **Engine down or too slow:** the open is answered by the fail mode, as when `clamd` is down. Third-party
+  engines have no built-in EICAR fallback.
+- **Large files:** files over `[engine] max_mb` are not sent to the engine. They are logged as an error and
+  answered by the fail mode.
+- **The file content leaves the scanner.** ICAP and HTTP engines receive each file over the network, and the
+  Vision One SDK sends it to Trend's cloud service. Use TLS (`tls = yes` for ICAP, an `https://` URL for
+  HTTP); the server certificate is always verified, and `ca_file` trusts a private CA or a self-signed
+  certificate.
+
+**`scanner.conf` reference.** The wizard writes every field with a comment above it. The sections replace
+`[clamd]`:
+
+```ini
+[engine]
+type = icap                 # clamav | icap | http | plugin
+max_mb = 2000               # larger files are not sent to the engine
+version =                   # optional text added to the verdict cache key
+
+[icap]
+host = 10.0.3.20
+port = 1344                 # 11344 is the usual ICAPS (TLS) port
+service = avscan            # icap://host:port/<service>: vendor-specific
+method = RESPMOD            # RESPMOD (most antivirus services) or REQMOD
+tls = no
+ca_file =
+infected_headers = X-Infection-Found, X-Violations-Found, X-Virus-ID, X-Virus-Name
+```
+
+```ini
+[engine]
+type = http
+
+[http]
+url = https://scanner.example.com/api/v1/scan
+method = POST
+upload = multipart          # multipart (form field) or raw (file as the body)
+field = file
+auth_header = Authorization
+auth_scheme = Bearer
+secret_file = /etc/fpolicy-av/engine.secret
+verdict_path = result.verdict             # dotted path in the JSON reply
+infected_values = infected, malicious, malware, virus, true, 1   # add nonzero for counts
+signature_path = result.threat_name
+version_url =                              # optional GET returning the engine version
+version_path =
+ca_file =
+```
+
+```ini
+[engine]
+type = plugin
+
+[plugin]
+module = /opt/fpolicy-av/engines/<plugin>.py   # owner root, not writable by group or others
+sys_path =                                      # extra import paths (e.g. a venv's site-packages)
+# any other key is passed to the plugin's setup(options)
+```
+
+After changing `scanner.conf`: `sudo -u fpolicy-av python3 /opt/fpolicy-av/fpolicy_av_linux.py --check`,
+then `sudo systemctl restart fpolicy-av`.
+
+**ICAP engines.** A clean file must come back as `204` (or `200` unmodified). An infected one comes back with
+a threat header (`X-Infection-Found`, `X-Violations-Found`, `X-Virus-ID` ...) or a block page (an HTTP 4xx
+response). If your engine reports the threat in another header, add it to `infected_headers`. The service
+name in the URL is vendor-specific: take it from the engine's ICAP documentation (`avscan` for c-icap).
+
+**HTTP APIs.** Try the API by hand with one file first, for example
+`curl -s -H 'Authorization: Bearer <key>' -F file=@eicar.txt <url>`. Then point `verdict_path` and
+`signature_path` at the fields of that JSON reply.
+
+**Plugins.** A plugin is a Python file with `scan(path, timeout)`, returning `(infected, signature or None)`
+and raising an exception on errors. `setup(options)`, `version()` and `check()` are optional.
+`engines/example_eicar.py` shows the interface; it only detects the EICAR test string, so never use it to
+protect data. The server runs a stuck plugin call into the deadline (answered by the fail mode), turns its
+exceptions into scan errors, and refuses a plugin file that group or others can change.
+
+**Trend Micro.**
+
+- **Vision One File Security:** answer `trendmicro`. The wizard asks for the region and the API key. The key
+  needs the "Run file scan via SDK" permission. Current SDK releases need Python 3.11 or later, so use
+  Ubuntu 24.04 (3.12) for the scanners; on 22.04 pip installs an older SDK release. The scanners need
+  outbound HTTPS to the Vision One region. The plugin, `engines/trendmicro_visionone.py`, was written from
+  the SDK documentation and tested only against a stand-in: test it with your account (LX-13 to LX-15).
+- **A Trend Micro product that offers ICAP:** answer `icap`.
+- **Trend's classic NetApp integration** (Vscan through the ONTAP AV Connector) is driven by ONTAP Vscan,
+  not by this scanner. It doesn't apply at the cache (section 1).
+
 ---
 
 ## 7. Deployment order
@@ -348,6 +494,9 @@ In the tests, `X:` is a client drive mapped to a watched share on a write-around
 | LX-10 | `sudo umount /mnt/fpolicy-av/<svm>`, then open any file on a watched share | Answered by fail mode, log `SHARE ... missing: is the scan$ share mounted?`. Remount with `sudo mount -a -t cifs` |
 | LX-11 | Create `R&D test.txt` with the EICAR string on a watched share, close, reopen | Denied: `&` in names is decoded |
 | LX-12 | Repeat LX-3 on `Y:` (write-back cache) | Same result at the cache. The data reaches the origin when the file is closed (write-back flush) |
+| LX-13 | Third-party engine: `sudo -u fpolicy-av python3 /opt/fpolicy-av/fpolicy_av_linux.py --check` | "scanning engine" section all `[ OK ]`: connection, version, EICAR `FOUND`, clean file clean; each share scanned through the engine |
+| LX-14 | Third-party engine: repeat LX-3 and LX-4 | Same results; the log shows `via icap`, `via http` or `via plugin:<name>` and the engine's threat name |
+| LX-15 | Third-party engine: block the engine (security group or stop it), open a clean file | Answered by the fail mode (`undecided: scan error`); `--check` reports the engine FAIL. Unblock: scans resume |
 
 Large-file test file from a Windows client (150 MB of random data plus EICAR):
 
@@ -365,7 +514,7 @@ Suggested pilot success criteria:
 1. EICAR written through each cache type is denied at the next open (LX-3, LX-12).
 2. A large infected file is denied from its second open (LX-4).
 3. Clean-file open latency stays within an agreed budget (see the `STATS` log lines).
-4. Cache, clamd and mount outages behave as configured (LX-6 to LX-8, LX-10).
+4. Cache, clamd (or engine) and mount outages behave as configured (LX-6 to LX-8, LX-10, LX-15).
 5. Open and scan rates are measured and recorded, for sizing.
 
 ---
@@ -385,6 +534,12 @@ Suggested pilot success criteria:
 - **Verdicts with lab-only signatures:** without `freshclam`, the `clamd` version string doesn't change with signature updates, so cached verdicts only expire by TTL.
 - **Package upgrades of `clamav-daemon`** rebuild `clamd.conf` from debconf. The values the wizard set are read back from the existing file, and apt is told to keep edited files, but after an upgrade run LX-1 to confirm `VERSION` and fdpass still work.
 - **`probe_codes`** must stay `false` outside lab diagnostics: with it on, any file named `*__probeN__*` gets code N unscanned.
+- **Third-party engines were tested against c-icap and test servers only.** Validate the engine you choose
+  with LX-13 to LX-15. The Trend Vision One plugin is a template from the SDK documentation: test it with
+  your account.
+- **Third-party engines receive the file content.** ICAP and HTTP engines get each file over the network, and
+  the Vision One SDK sends it to Trend's cloud. Use TLS, and check this against your data policy.
+- **No EICAR fallback with a third-party engine:** when the engine is down, every open follows the fail mode.
 - **Not yet run end to end against a production SVM:** see the status note at the top. Start with LX-1 to LX-3. The Valkey source build on 22.04 is untested; Redis on 22.04 or Valkey on 24.04 are the tested paths.
 
 ---
@@ -413,10 +568,19 @@ The `linux-scanner-kit` folder delivered with this document holds the scripts. C
 | `setup_scanner.py` | Scanner wizard |
 | `setup_cache.py` | Cache wizard |
 | `fpolicy_av_linux.py` | FPolicy server (the wizard copies it to `/opt/fpolicy-av/`) |
+| `fpav_common.py` | Code the two wizards share (output, prompts, command runner, file writes); keep it next to them |
+| `fpav_engines.py` | The server's ICAP, HTTP and plugin clients (installed next to the server when one of them is chosen) |
+| `engines/` | Scanning plugins: `example_eicar.py` (EICAR only, for tests) and `trendmicro_visionone.py` (Trend Vision One template) |
+| `av_backends/` | The engine choices of the scanner wizard: `clamav.py`, `icap.py`, `http_api.py`, `plugin.py`, `trendmicro.py`, with `base.py` and `third_party.py`; keep it next to the wizards |
 | `README.md` | Quick start |
 | `NOTICE.txt` | Where the installed packages come from, and their licences |
 | `tests/test_server.py` | Optional end-to-end test of the server on a scanner |
-| On a scanner | `/etc/fpolicy-av/` (`scanner.conf`, `creds/`, `wizard-answers.json`, `ontap-commands.txt`), `/opt/fpolicy-av/`, `/var/log/fpolicy-av/`, `/var/log/fpolicy-av-setup/`, `/etc/systemd/system/fpolicy-av.service`, `/etc/logrotate.d/fpolicy-av`, `/mnt/fpolicy-av/<svm>`, clamd drop-ins, `/etc/apparmor.d/local/usr.sbin.clamd` |
+| `tests/test_backends.py` | Offline test of the engine choice (no root needed) |
+| `tests/test_engines.py` | Test of the ICAP, HTTP and plugin engines with built-in test servers, and optionally a real ICAP service |
+| `CHANGELOG.md` | What changed in versions 4.0, 3.0 and 2.1 |
+| `sonar-project.properties` | SonarQube settings for re-scanning the kit (`tests/` as test code) |
+| `SAST_Review.html` (next to this document) | The static-analysis review: what was fixed, and the findings to mark as safe |
+| On a scanner | `/etc/fpolicy-av/` (`scanner.conf`, `creds/`, `wizard-answers.json`, `ontap-commands.txt`; with a third-party engine also `ENGINE-SETUP.txt` and `engine.secret`), `/opt/fpolicy-av/` (with `fpav_engines.py`, `engines/` and, for Trend, `venv/`), `/var/log/fpolicy-av/`, `/var/log/fpolicy-av-setup/`, `/etc/systemd/system/fpolicy-av.service`, `/etc/logrotate.d/fpolicy-av`, `/mnt/fpolicy-av/<svm>`, clamd drop-ins, `/etc/apparmor.d/local/usr.sbin.clamd` |
 | On a cache node | Managed blocks in `redis.conf` / `valkey.conf` / `sentinel.conf`, `/etc/fpolicy-av/cache-wizard-answers.json`; for source builds, `/usr/local/bin/valkey-*` and `/etc/systemd/system/valkey-*.service` |
 
 ---
@@ -738,10 +902,602 @@ STATS   last 300 s: screens=1834 allow=1820 deny=3 undecided=0 unmapped=0 scans_
 
 ---
 
-## 14. References
+## 14. FAQ
+
+Questions asked while the pilot was built, reviewed and deployed. Replace values in <angle brackets> with your own.
+
+### 14.1 Design and components
+
+**Q1. Does the setup install ClamAV too?**
+
+Yes. There are two wizards. `setup_scanner.py`, for scanner hosts, installs and sets up ClamAV completely:
+
+- **Packages:** `clamav`, `clamav-daemon`, `clamav-freshclam`, `clamdscan`, from the Ubuntu repositories.
+- **clamd configuration:** local socket, file-size limits, the VERSION command, and the systemd and AppArmor settings Ubuntu needs.
+- **Signatures:** the official ones with `freshclam` if you say yes, plus the EICAR test signature.
+- **Test:** starts `clamd` and checks it detects an EICAR file, by fdpass and by INSTREAM.
+
+`setup_cache.py` only installs the shared cache: Redis or Valkey, and Sentinel.
+
+That is with the `clamav` engine, the default. With a third-party engine (6.4), nothing antivirus is installed on the scanner.
+
+**Q2. Can I install only the scanner, without any cache or Sentinel?**
+
+Yes. Run only `setup_scanner.py` and answer **No** to "Use a shared Redis/Valkey verdict cache?".
+
+- **What you get:** each scanner keeps its own verdicts in memory, up to 50,000.
+- **What you give up:** verdicts aren't shared between scanners (a file can be scanned once per scanner) and they're lost when the service restarts.
+- With a single scanner, nothing else is lost.
+
+**Q3. Is Sentinel the quorum keeper that passes traffic to the other cache when one goes down?**
+
+It keeps the quorum, but it doesn't pass traffic on. It only tells clients which node is the primary.
+
+1. The scanners ask a Sentinel which node is the primary, then connect to that node directly.
+2. The Sentinels watch the primary. If enough of them (the quorum, 2 of 3) agree it has been down for more than 5 s, they promote the replica.
+3. The scanners notice the failure within 0.5 s and carry on with their local memory. They ask a Sentinel again every 30 s and reconnect to the new primary.
+
+You need 3 Sentinels, so that losing one machine still leaves a majority. With two cache nodes, the third Sentinel runs on a scanner (the cache wizard's `sentinel` role).
+
+**Q4. Is the Sentinel the "quorum machine"?**
+
+No: Sentinel is a small process, not a dedicated machine. The quorum is the group of Sentinels. Here there are three (one on each cache node and one on a scanner), and 2 must agree the primary is down before the replica is promoted.
+
+**Q5. If both cache nodes go down, does the FPolicy server fall back to its log?**
+
+It falls back to its **in-memory verdict cache**, the same as running without a shared cache. It doesn't read the log.
+
+- Opens are never blocked or slowed down by the cache outage; files just get scanned more often.
+- The scanner retries the shared cache every 30 s and reconnects by itself.
+
+**Q6. Who is the Sentinel primary in my deployment?**
+
+There's no Sentinel primary: the Sentinels are equals, and only pick a leader for the moment it takes to run a failover. What they track is the **data primary**, the cache node that receives the writes. To see which one it is, on any cache node:
+
+```
+export REDISCLI_AUTH='<cache password>'
+valkey-cli --no-auth-warning -p 26379 sentinel get-master-addr-by-name fpolicy-cache
+```
+
+**Q7. In the scanner wizard, what does "connect directly or through Sentinel" mean?**
+
+It's how the scanner finds the cache primary.
+
+- **Direct:** the scanner always uses one fixed address (the primary's IP, port 6379). If that node fails and the replica is promoted, the scanner keeps using the old address. The shared cache then stops working until you change the configuration, and the scanner carries on with its own in-memory verdicts (not its log). If the old primary comes back, it rejoins as a read-only replica, so the scanner still can't write to it.
+- **Through Sentinel:** the scanner asks the Sentinels for the current primary and connects to it. After a failover (5–10 s) it follows the new primary by itself. Verdicts already replicated are still there.
+
+With a primary, a replica and Sentinels, choose **sentinel** and list all three Sentinels: `<cache1-ip>:26379,<cache2-ip>:26379,<scanner-ip>:26379`, with the monitored name `fpolicy-cache`.
+
+**Q8. In which order do I install the cache nodes and the scanner?**
+
+1. Cache node 1: `setup_cache.py`, role `primary`, with Sentinel.
+2. Cache node 2: `setup_cache.py`, role `replica` (pointing at node 1), with Sentinel.
+3. Scanner: `setup_cache.py`, role `sentinel` (the third Sentinel).
+4. Scanner: `setup_scanner.py`, cache through Sentinel.
+
+The order isn't strict. If you ran `setup_scanner.py` first:
+
+- **The scanner's IP is already in the Sentinel list:** just install its Sentinel afterwards. The scanner picks it up by itself.
+- **It isn't:** install the Sentinel, add `<scanner-ip>:26379` to the `sentinel =` line of `/etc/fpolicy-av/scanner.conf`, then run `sudo systemctl restart fpolicy-av`.
+
+Use the same cache password everywhere.
+
+**Q9. The first node is the primary. Should the second be the replica, with Sentinel too?**
+
+Yes. On the second node run `sudo python3 setup_cache.py` and answer:
+
+- **Role:** `replica`
+- **Primary host:** the first node's private IP
+- **Password:** the same as on the primary
+- **"Also run Sentinel":** yes, monitoring the primary's IP, with name `fpolicy-cache` and quorum `2`
+
+If you answered "no" to Sentinel on the primary, re-run the wizard there and say yes.
+
+**Q10. What is "Configure the data node"?**
+
+A **data node** is a cache node that stores the verdicts: the primary or the replica. A Sentinel-only host stores no data, so the wizard skips this step there. The step:
+
+1. **Writes a managed block** at the end of `valkey.conf`:
+
+    - `bind` (localhost plus the node's IP), `port 6379`, `protected-mode`;
+    - `maxmemory` with `allkeys-lru`, so the oldest verdicts are dropped when memory is full;
+    - `requirepass` and `masterauth` (the password);
+    - persistence (RDB snapshots by default);
+    - on the replica only, `replicaof <primary-ip> 6379`.
+
+2. **Restarts** `valkey-server` and waits for it to answer PING.
+3. **Checks the result:** on the primary, a write/read test; on the replica, it waits up to 60 s for the replication link to come up.
+
+**Q11. Does the wizard ask whether to install ClamAV or to connect another engine, like Trend Micro?**
+
+Yes. The first question of `setup_scanner.py` is the antivirus engine (section 6.4):
+
+- `clamav` (the default) installs ClamAV on the scanner, as in earlier versions;
+- `icap`, `http` and `plugin` connect an engine that runs elsewhere, or that a vendor SDK reaches;
+- `trendmicro` is the plugin preset for Trend Vision One File Security.
+
+Trend's classic NetApp integration (Vscan through the ONTAP AV Connector) is driven by ONTAP Vscan, not by this scanner, and doesn't apply at the cache. A Trend Micro product reached over ICAP, or Vision One through its SDK, does work with the scanner.
+
+**Q12. What does it take to point the scanner at an ICAP server, a vendor SDK or an API instead of ClamAV?**
+
+Kit 4.0 does it: choose `icap`, `http` or `plugin`. The wizard:
+
+1. asks for the connection settings;
+2. writes `[engine]` and the engine's section to `scanner.conf`;
+3. stores an API key in `/etc/fpolicy-av/engine.secret`;
+4. tests the engine with an EICAR and a clean file.
+
+Settings can be left blank and finished later (`ENGINE-SETUP.txt`). On the server side, `fpav_engines.py` holds the ICAP, HTTP and plugin clients. Section 6.4 lists every field.
+
+### 14.2 ONTAP and FSx for ONTAP
+
+**Q13. Why `vserver cifs share modify -share-name scan$ -vscan-fileop-profile no-scan`?**
+
+It makes ONTAP's built-in antivirus (Vscan) ignore every file access made through `scan$`. The scanner reads every file it checks through that share. If Vscan is on for the SVM, now or later, each of those reads would also trigger Vscan:
+
+- **Mandatory scanning with no Vscan server connected:** ONTAP refuses the open, so the scanner can't read any file and every decision falls back to the fail mode.
+- **A partner engine connected:** every file is scanned twice, which adds load and makes users' opens slower.
+
+- `scan$` points at `/`, so it reaches every volume, including ordinary volumes where Vscan does apply.
+- The setting has no effect on FPolicy. The scanner's reads don't trigger FPolicy because `scan$` isn't in the policy scope.
+- A `no-scan` share bypasses Vscan, so only the scanner's service account should have access to it, read-only. The wizard prints the commands for that.
+
+**Q14. "? scan$ share name [scan$]": is that the share at the root of the SMB server?**
+
+Nearly. That question only asks for the share's **name**. The **path** is the next question:
+
+```
+? scan$ share name [scan$]:                          <- name of the hidden share
+? scan$ share path in the SVM namespace [/]:         <- where it points (/ = namespace root)
+```
+
+Both must match what you created on ONTAP (`vserver cifs share create -vserver <svm> -share-name scan$ -path /`). With the defaults, press Enter twice. If the path isn't `/`, every watched share must sit under it; the wizard refuses any share outside it.
+
+```
+vserver cifs share show -vserver <svm> -share-name scan$ -fields path
+```
+
+**Q15. "FPolicy connects from data LIFs whose service policy includes data-fpolicy-client": on FSx I can't change service policies.**
+
+You most likely don't need to: check it rather than change it.
+
+- ONTAP opens the FPolicy connection to the scanner (TCP 9898), from the SVM's data LIFs, one connection per node.
+- Since ONTAP 9.8, a data LIF can do this only if its service policy includes `data-fpolicy-client`.
+- The connection arrives from a data LIF IP. That's the address to allow in the scanner's security group and in `allowed_clients`.
+
+```
+network interface show -vserver <svm> -fields address,service-policy
+network interface service-policy show -vserver <svm> -policy <policy from above>
+```
+
+If `data-fpolicy-client` is missing, open an AWS Support case (fsxadmin can't edit LIFs). Two checks prove the connection works: `vserver fpolicy show-engine -vserver <svm>` shows `connected` for every node, and the scanner log shows `FPolicy client connected from <IP>`.
+
+**Q16. Which ONTAP commands do I need for FPolicy?**
+
+The scanner wizard saves the exact commands for your answers in `/etc/fpolicy-av/ontap-commands.txt` (`sudo cat` it). The general form, for SVM `<svm>` and scanner `<scanner-ip>`, run on the FSx CLI (`ssh fsxadmin@<management endpoint>`):
+
+**1. scan$** (before the scanner's mount step):
+
+```
+vserver cifs share create -vserver <svm> -share-name scan$ -path /
+vserver cifs share access-control delete -vserver <svm> -share scan$ -user-or-group Everyone
+vserver cifs share access-control create -vserver <svm> -share scan$ -user-or-group "<DOMAIN>\<svc_account>" -permission Read
+vserver cifs share modify -vserver <svm> -share-name scan$ -vscan-fileop-profile no-scan
+```
+
+**2. FPolicy** (after the scanner is running):
+
+```
+vserver fpolicy policy external-engine create -vserver <svm> -engine-name av_engine -primary-servers <scanner-ip> -port 9898 -extern-engine-type synchronous -ssl-option no-auth -extern-engine-format xml
+vserver fpolicy policy event create -vserver <svm> -event-name av_open -protocol cifs -file-operations open -filters exclude-directory
+vserver fpolicy policy event create -vserver <svm> -event-name av_close -protocol cifs -file-operations close -filters close-with-modification,exclude-directory
+vserver fpolicy policy create -vserver <svm> -policy-name av_pol -events av_open,av_close -engine av_engine -is-mandatory false
+vserver fpolicy policy scope create -vserver <svm> -policy-name av_pol -shares-to-include <share1>,<share2>
+vserver fpolicy enable -vserver <svm> -policy-name av_pol -sequence-number 1
+```
+
+- `-shares-to-include`: the user-facing shares in the `[shares]` section of `scanner.conf`. Never `scan$`.
+- `-is-mandatory false` matches fail mode "open"; use `true` for "closed".
+- With several scanners, list all their IPs in `-primary-servers`.
+
+**3. Check:**
+
+```
+vserver fpolicy show-engine -vserver <svm>          # connected
+vserver fpolicy show -vserver <svm>
+network interface show -vserver <svm> -fields address,service-policy
+```
+
+In AWS, the scanner's security group needs inbound TCP 9898 from the FSx data LIF IPs, or from the FSx security group.
+
+**Q17. My shares (test, vol1) don't appear in /mnt/fpolicy-av, only one folder does.**
+
+That's expected. The wizard mounts only `scan$`, once per SVM, at `/mnt/fpolicy-av/<svm>`. Because `scan$` points at `/`, the shares appear as folders inside it at their namespace path; for example, `vol1` at `/vol1` is read at `/mnt/fpolicy-av/<svm>/vol1`. Check with `sudo` (only root and `fpolicy-av` can read the mount):
+
+```
+findmnt -t cifs
+sudo ls -la /mnt/fpolicy-av/<svm>
+sudo sed -n '/^\[shares\]/,$p' /etc/fpolicy-av/scanner.conf
+```
+
+If a folder is missing, the path you gave for that share doesn't match its real path. Check it on ONTAP (`vserver cifs share show -vserver <svm> -fields path`), then fix it in one of two ways:
+
+- re-run the wizard, which offers your previous answers as defaults;
+- or edit `[shares]` in `scanner.conf` and restart the service.
+
+Confirm with `sudo -u fpolicy-av python3 /opt/fpolicy-av/fpolicy_av_linux.py --check`.
+
+**Q18. Should I mount the watched shares myself under /mnt/fpolicy-av?**
+
+No. The watched shares are in the FPolicy scope: if the scanner read files through them, each of its own reads would trigger a screen request to itself. Every open would then wait until the deadline and be answered by the fail mode. The scanner reads only through `scan$`, which is outside the scope.
+
+If you really want one mount per volume, create extra hidden shares outside the scope (for example `scan_vol1$` with `-vscan-fileop-profile no-scan`, read-only for the service account). Mount them with the wizard's options (`ro,vers=3.1.1,credentials=/etc/fpolicy-av/creds/<svm>.cred,uid=fpolicy-av,gid=fpolicy-av,file_mode=0440,dir_mode=0550,cache=none,actimeo=0,noserverino`) and point `[shares]` at them.
+
+**Q19. To test, do I have to emulate a client from a separate EC2 instance?**
+
+You need an SMB client that opens files through a watched share, but it doesn't have to be a new instance. A Windows instance or your own PC is the most realistic; another Linux host, or the scanner itself with a separate client mount, also works.
+
+**Windows:**
+
+1. Map the share: `net use Z: \\<SVM SMB endpoint>\<share>`.
+2. Open a file: the log shows `ALLOW ... clean`.
+3. Save the EICAR line as `Z:\eicar.txt`: the log shows `INFECTED (close)`.
+4. Open it again: "Access denied", and the log shows `DENY`.
+
+Disable Defender real-time protection, or add an exclusion, first; otherwise it deletes the test file before it reaches the share.
+
+**Linux:**
+
+```
+sudo mkdir -p /mnt/testclient
+sudo mount -t cifs '//<SVM SMB endpoint>/<share>' /mnt/testclient -o vers=3.1.1,cache=none,username=<user>,domain=<DOMAIN>
+echo hello | sudo tee /mnt/testclient/clean.txt && sudo cat /mnt/testclient/clean.txt      # allowed
+printf '%s\n' 'X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' | sudo tee /mnt/testclient/eicar.txt
+sleep 3; sudo cat /mnt/testclient/eicar.txt                                                  # Permission denied
+```
+
+Never use `scan$` or `/mnt/fpolicy-av` as the test client. Use `cache=none`, or the reopen may never reach ONTAP.
+
+### 14.3 Verdicts and cache behaviour
+
+**Q20. Once a file is detected as infected, is the FPolicy server the one that blocks access?**
+
+The FPolicy server decides; ONTAP does the blocking. On every open, ONTAP asks the server, the server answers "deny" for an infected file, and ONTAP refuses the open. The file stays on the volume: nothing is moved or deleted.
+
+**Q21. Does the server deny because it finds the file as INFECTED in its log?**
+
+No: the log is only a record. The deny comes from the **verdict cache**, which is the scanner's in-memory store, plus Redis/Valkey if configured. It's keyed by path, size, modification time and signature version. Without a cached verdict, the file is scanned again.
+
+**Q22. Isn't the scanner's in-memory store the /var/log/fpolicy-av/fpolicy_av.log file?**
+
+No. The in-memory store is RAM inside the running `fpolicy-av` process: up to 50,000 verdicts, cleared when the service restarts. The log file is written for people, and the server never reads it back.
+
+**Q23. If there's no verdict for a file, is it scanned again?**
+
+Yes. On a cache miss the file is scanned and the result stored.
+
+- **Up to the sync limit (default 100 MB):** the scan happens while the open waits. If it isn't done by the deadline (default 15 s), the fail mode answers and the scan finishes in the background.
+- **Over the limit:** the open is allowed at once and the file is scanned in the background.
+
+**Q24. Large files: what if I open one twice before its scan finishes, or its verdict falls out of the cache? And how many verdicts does the cache node hold?**
+
+- **Second open before the scan finishes:** also allowed, since there's no verdict yet. The file is still scanned only once.
+- **Verdict dropped:** the process starts again, so the next open is allowed and the file rescanned. That happens when the verdict is evicted, the service restarts, or the signature version changes. With a shared cache, the scanner checks Redis/Valkey first, so dropping out of local memory alone doesn't restart it.
+- **On the cache node:** no fixed count. The limit is the memory cap set in the wizard (default: a quarter of the RAM). Each verdict takes a few hundred bytes, so 1 GB holds several million. When the node is full, the least recently used verdicts are dropped, and each one also expires after its TTL (24 h by default). The 50,000 local entries still sit in front as a fast first layer.
+
+**Q25. Is the 24-hour TTL the same behaviour as Trend Micro's?**
+
+Not exactly. With Vscan and a partner engine, ONTAP keeps its own per-file "scanned" status. That status is reset when the file changes, when the Vscan configuration changes, or when the engine reports new definitions; there's no fixed timer. This scanner is similar for changed files and new ClamAV signatures, which both change the key. The 24 h TTL is an extra, configurable safety net on the shared cache. Check the exact Vscan behaviour in the ONTAP documentation or with the vendor.
+
+**Q26. Why is the 24-hour TTL a safety net, if a modified file gets a new key anyway?**
+
+A modified file doesn't need it. The TTL covers cases where the key stays the same but the verdict should change:
+
+1. **Content changed without changing the key:** a file rewritten with the same size and its modification time reset.
+2. **New signatures that don't change the version string:** for example, only the lab signature loaded.
+3. **Housekeeping:** entries for deleted or renamed files expire.
+
+> The TTL applies only to the shared Redis/Valkey cache. The local in-memory cache has no TTL. Adding one is a small change that has been noted but not made.
+
+**Q27. If content changes without changing the key, wouldn't the atime show it?**
+
+No, atime is the wrong signal:
+
+- it is the last *access* time, updated on reads;
+- it's often turned off for performance;
+- SMB clients can set it.
+
+The better signal is **ctime** (ChangeTime in SMB), which the file system updates on every write and metadata change.
+
+The gap is also smaller than it looks. A write through a watched share ends with a close-with-modification, which triggers a rescan that overwrites the verdict. The remaining risk is a change made outside the FPolicy scope: on the origin, over NFS, or through an unwatched share.
+
+**Q28. Would adding the ctime to the cache key close that gap?**
+
+Mostly yes.
+
+- **Why it works:** ctime moves with every change and normal file calls can't set it. Putting the modification time back is itself a change, so it moves the ctime. FlexCache serves the origin's attributes, so changes made at the origin show too. It costs nothing: the scanner reads the attributes anyway.
+- **Caveat:** on Windows, low-level APIs can set ChangeTime. Whether ONTAP accepts that from an SMB client needs a lab test (compare `stat` before and after resetting the write time).
+- **Side effects:** metadata-only changes also cause one rescan, and every file is rescanned once when the key format changes.
+- **What it doesn't fix:** new signatures that don't change ClamAV's version string. That case needs a TTL on the local cache.
+
+Both changes are noted; neither is in the kit yet.
+
+### 14.4 Logs and monitoring
+
+**Q29. Without a cache, where can I tail the SMB operations on a file and ClamAV's decisions?**
+
+Logging is the same with or without a cache. There are three places to look.
+
+1. **The scanner's decisions**, with the ClamAV verdict, file, client IP and timing:
+
+```
+sudo tail -f /var/log/fpolicy-av/fpolicy_av.log        # or: journalctl -u fpolicy-av -f
+```
+
+2. **ClamAV's own log**, `/var/log/clamav/clamav.log`: detections only, and no file names (with fdpass, clamd only receives a file handle).
+3. **Every SMB operation:** the scanner only sees opens and closes of modified files.
+
+    - For the full request ONTAP sent, set `raw_dump = 100000` in `scanner.conf`, restart, and tail `fpolicy_av_raw.log`.
+    - For reads, writes, renames, deletes and permission changes, use ONTAP native auditing (`vserver audit create ... -events file-ops`), with SACLs on the folders you want to watch.
+
+**Q30. How big can the log get, how many rows does it hold, and does it rotate?**
+
+- **No row limit.** Lines are about 150–250 bytes each; about 1 million opens a day is roughly 200 MB a day.
+- **Rotates automatically** (`/etc/logrotate.d/fpolicy-av`): weekly, with 8 compressed copies kept (about two months), copy-and-truncate, so no restart is needed. To also rotate by size, add `maxsize 100M` inside the braces.
+- **"cached local, 2 ms"** is the verdict cache, not the log: the answer came from memory, 2 ms after ONTAP asked. That cache holds 50,000 verdicts; raise it with `local_entries = 200000` under `[cache]` in `scanner.conf`.
+
+**Q31. Does the journal rotate as well?**
+
+Yes, on its own, by size: by default up to 10% of the file system, capped at 4 GB, with the oldest entries deleted first and no time limit. It's shared by all services and rate-limited (10,000 lines per service per 30 s by default), so the log file, not the journal, is the complete record.
+
+```
+journalctl --disk-usage
+sudo journalctl --vacuum-size=500M      # or --vacuum-time=2weeks
+```
+
+For permanent limits, set `SystemMaxUse` and `MaxRetentionSec` in `/etc/systemd/journald.conf.d/`.
+
+**Q32. Where are the rotated logs and the history?**
+
+Next to the current file in `/var/log/fpolicy-av/`: `.log.1`, then `.log.2.gz` to `.log.8.gz`.
+
+```
+sudo ls -la /var/log/fpolicy-av/
+sudo zgrep 'DENY' /var/log/fpolicy-av/fpolicy_av.log*            # all weeks
+sudo zgrep -h 'eicar.txt' /var/log/fpolicy-av/fpolicy_av.log* | sort
+journalctl -u fpolicy-av --since "2026-11-01 08:00" --until "2026-11-01 18:00"
+```
+
+Other logs: `/var/log/clamav/clamav.log*` (clamd), `/var/log/clamav/freshclam.log*` (signature updates), `/var/log/fpolicy-av-setup/` (one transcript per wizard run).
+
+**Q33. `ll` shows 1080352 for the log. How much is that?**
+
+1,080,352 bytes is about 1 MB (1.03 MiB), roughly 4,000–7,000 log lines. Use `sudo wc -l` for the exact line count and `ls -lh` or `du -sh` for readable sizes.
+
+**Q34. Where do I tail to see if a file gets infected?**
+
+On every scanner (ONTAP spreads requests across them):
+
+```
+sudo tail -f /var/log/fpolicy-av/fpolicy_av.log | grep -E 'DENY|INFECTED'
+```
+
+- `DENY SMB_OPEN ... [<signature> via clamav-fdpass ...] client=<ip>`: found while the open waited.
+- `DENY ... [<signature>, cached local|shared ...]`: refused from a stored verdict.
+- `INFECTED (close|large|deadline) ...`: found by a background scan; the next open is denied.
+
+`/var/log/clamav/clamav.log` also shows a `FOUND` line for each detection.
+
+**Q35. How do I know whether the scanner is running?**
+
+A `STATS` line every 5 minutes in `fpolicy_av.log` means the service is up. `screens=0` means ONTAP sent no requests in that window: either no file was opened on a watched share, or FPolicy isn't configured or connected yet. The `screens=3` seen right after install comes from the wizard's self-test.
+
+```
+systemctl status fpolicy-av --no-pager
+sudo -u fpolicy-av python3 /opt/fpolicy-av/fpolicy_av_linux.py --check
+sudo -u fpolicy-av python3 /opt/fpolicy-av/fpolicy_av_linux.py --selftest
+# ONTAP:
+vserver fpolicy show-engine -vserver <svm>          # the scanner must be "connected"
+```
+
+### 14.5 Valkey / Sentinel checks
+
+**Q36. Why do I have to export a password, when the check was supposed to answer NOAUTH?**
+
+`NOAUTH Authentication required` is Valkey's answer to a client that connects *without* the password. Expecting NOAUTH from `valkey-cli -p 26379 ping` was a test proving the password is enforced; it isn't a "no password" setting. The cache nodes and the Sentinels all require the password, so every check has to send it.
+
+```
+export REDISCLI_AUTH='<cache password>'     # valkey-cli sends it; it stays off the command line
+alias vc='valkey-cli --no-auth-warning'
+# ... checks ...
+unset REDISCLI_AUTH
+```
+
+> On Ubuntu 24.04 (Valkey 7.2), `valkey-cli` reads `REDISCLI_AUTH` and ignores `VALKEYCLI_AUTH`.
+
+**Q37. What do I run in Valkey to check replication?**
+
+On the replica:
+
+```
+vc info replication | grep -E 'role|master_host|master_link_status'
+vc -h <primary-ip> -p 6379 ping          # PONG = path and password OK; timeout = security group; WRONGPASS = password
+```
+
+On the primary:
+
+```
+vc info replication | grep -E 'role|connected_slaves|slave0'
+```
+
+**Q38. How do I see that the Sentinels and the quorum are fine, and which node is the primary?**
+
+```
+vc -p 26379 sentinel ckquorum fpolicy-cache                  # OK 3 usable Sentinels ...
+vc -p 26379 sentinel get-master-addr-by-name fpolicy-cache   # current primary
+vc -p 26379 sentinel master fpolicy-cache   | paste - - | grep -wE '^(ip|flags|num-slaves|num-other-sentinels|quorum)'
+vc -p 26379 sentinel replicas fpolicy-cache | paste - - | grep -wE '^(ip|flags|master-link-status)'
+vc -p 26379 sentinel sentinels fpolicy-cache | paste - - | grep -wE '^(ip|flags)'
+```
+
+Healthy means: the primary's flags are `master`, `num-other-sentinels` is 2, and the replica shows `master-link-status ok`.
+
+**Q39. How do I make sure verdicts are written into the cache?**
+
+On the primary (or from the scanner with `-h <primary-ip>`):
+
+```
+vc info keyspace                                         # db0:keys=N grows as files are scanned
+vc --scan --pattern 'verdict:*' | wc -l
+vc --scan --pattern 'verdict:*' | head -5                # verdict:<path>|<size>|<mtime_ns>|<ClamAV version>
+vc get "$(vc --scan --pattern 'verdict:*' | head -1)"    # "0:" clean, "1:<signature>" infected
+vc ttl "$(vc --scan --pattern 'verdict:*' | head -1)"    # seconds left (86400 at most)
+```
+
+The replica should show the same count. To watch writes live (briefly; it slows the server), run `vc monitor | grep -E '"(SET|GET)" "verdict:'`. Each line starts with the client address, so you can see which scanner wrote it.
+
+**Q40. Where does each scanner write its verdicts?**
+
+All scanners write to the **current primary**, which they find through the Sentinels; the replica only gets copies.
+
+```
+# on the primary: connected clients
+vc client list | grep -oE 'addr=[0-9.]+' | sort | uniq -c
+# on each scanner
+sudo ss -tn state established '( dport = :6379 or dport = :26379 )'
+sudo -u fpolicy-av python3 /opt/fpolicy-av/fpolicy_av_linux.py --check
+sudo grep -E 'verdict cache|cached shared' /var/log/fpolicy-av/fpolicy_av.log | tail
+```
+
+A decision marked `cached shared` came from Valkey; `cached local` came from the scanner's own memory.
+
+**Q41. Where can I see the current cache password?**
+
+In the configuration files, readable with `sudo`:
+
+```
+# cache nodes
+sudo grep -E '^(requirepass|masterauth)' /etc/valkey/valkey.conf
+sudo grep -E '^(requirepass|sentinel auth-pass)' /etc/valkey/sentinel.conf
+# scanner
+sudo grep '^password' /etc/fpolicy-av/scanner.conf
+```
+
+It isn't kept in `wizard-answers.json`, and it's masked in the install logs. A `user default ... #<hash>` line in `sentinel.conf` holds only a hash.
+
+**Q42. `vc info keyspace` on the scanner says "Connection refused" on 127.0.0.1:6379.**
+
+That's expected: the scanner runs only a Sentinel (port 26379), not a data node. Point the command at the primary:
+
+```
+P=$(vc -p 26379 sentinel get-master-addr-by-name fpolicy-cache | head -1); echo "primary: $P"
+vc -h $P info keyspace
+```
+
+### 14.6 Troubleshooting the deployment
+
+**Q43. setup_cache.py shows WARN on "Configure Sentinel" (first node) and on "Configure the data node" (second node). Is that OK?**
+
+- **Sentinel WARN on the first node:** expected. It was the only Sentinel at the time, so there was no quorum yet.
+- **Data node WARN on the replica:** the replication link wasn't up within 60 s. That's either slow first sync, or the replica can't reach the primary on TCP 6379 or log in to it. Check `master_link_status` (Q37).
+
+**Q44. The scanner log shows "No master found for 'fpolicy-cache'", "Connection refused" and "AUTH <password> called without any password configured". (fixed in kit 3.0.1)**
+
+The scanner couldn't use any Sentinel, so it ran on its local cache only (scanning still worked).
+
+- **Connection refused** on an address: no Sentinel is listening there. It isn't installed yet, isn't running, or doesn't listen on that IP.
+- **"AUTH ... called without any password configured"**: that Sentinel has no password, but the scanner sends one.
+
+**Root cause** (Valkey, and Redis 7 on Ubuntu 24.04): installing the package starts Sentinel once with its stock configuration. Sentinel then saves a `user default on nopass ...` line in `sentinel.conf`, which overrides the `requirepass` the wizard adds. That's why `grep -c '^requirepass'` shows 1 and the Sentinel still has no password.
+
+**Fix on every Sentinel host** (kit 3.0.1's `setup_cache.py` does this itself and checks the result):
+
+```
+sudo grep -n '^user default' /etc/valkey/sentinel.conf     # a "nopass" line
+sudo sed -i '/^user default /d' /etc/valkey/sentinel.conf
+sudo systemctl restart valkey-sentinel
+valkey-cli -p 26379 ping                                    # must now answer NOAUTH
+```
+
+The scanner reconnects by itself within about 30 s (`verdict cache connected: ...` in its log).
+
+> Kit 3.0 and earlier also wrote the cache password into this log message, in clear text. Kit 3.0.1's `fpolicy_av_linux.py` masks it. After updating, change the cache password and remove or rotate the old logs.
+
+**Q45. I hadn't done the FPolicy configuration on ONTAP yet. What do I need?**
+
+The commands in Q16, or the file the wizard saved: `sudo cat /etc/fpolicy-av/ontap-commands.txt`. Then check that `vserver fpolicy show-engine` shows the scanner connected, and open a file on a watched share: an `ALLOW SMB_OPEN` line appears in the log.
+
+### 14.7 Testing
+
+**Q46. How do I run two test scripts in parallel instead of one after the other?**
+
+Replace `&&` with `&` and add `wait`:
+
+```
+./script.sh /mnt/testclient/ 1000 256 > run_testclient.log 2>&1 & p1=$!
+./script.sh /mnt/vol1/       1000 512 > run_vol1.log       2>&1 & p2=$!
+wait $p1; r1=$?; wait $p2; r2=$?
+echo "testclient exit=$r1  vol1 exit=$r2"
+```
+
+`&&` runs the second command only after the first succeeds. `&` starts both, and `wait` holds the prompt until both finish.
+
+### 14.8 Third-party engines (kit 4.0)
+
+**Q47. Which engine should I choose?**
+
+- **ClamAV** if you want everything on the scanners, with no other product. It is the tested default.
+- **ICAP** if your antivirus vendor offers an ICAP service. It is the most common integration point for commercial scan engines and gateways.
+- **HTTP** if the vendor offers a REST file-scanning API.
+- **Plugin** if the vendor only offers an SDK; `trendmicro` is the preset for Trend Vision One.
+
+Whatever you choose, the FPolicy side (scan$, the verdict cache, fail mode, deadlines) works the same way.
+
+**Q48. How do I connect Trend Micro?**
+
+- **Trend Vision One File Security:** answer `trendmicro`. You need the Vision One region and an API key with the "Run file scan via SDK" permission. The wizard installs the SDK in `/opt/fpolicy-av/venv` and tests a scan.
+    - Use Ubuntu 24.04 for the scanners: current SDK releases need Python 3.11 or later.
+    - The plugin was written from the SDK documentation: test it with your account first (LX-13 to LX-15).
+- **A Trend Micro product that offers ICAP:** answer `icap`, with the address and service name from its documentation.
+
+**Q49. What happens when the third-party engine is down or too slow?**
+
+The open is answered by the fail mode, exactly as when `clamd` is down: with fail mode "open" it is allowed, with "closed" it is denied, and the log shows `undecided`. There's no built-in EICAR fallback for third-party engines. A slow engine is cut off at the sync deadline (default 15 s), and the scan finishes in the background. `--check` shows whether the engine answers.
+
+**Q50. Does a third-party engine see the file contents?**
+
+Yes. ICAP and HTTP engines receive each scanned file over the network, and the Vision One SDK sends it to Trend's cloud service. Check that this fits your data-handling policy.
+
+- **ICAP:** use `tls = yes`.
+- **HTTP:** use an `https://` URL.
+
+The server certificate is always verified; `ca_file` trusts a private CA or a self-signed certificate. API keys are kept in `/etc/fpolicy-av/engine.secret` (root:fpolicy-av, 0640).
+
+**Q51. I left engine settings blank. How do I finish the set-up?**
+
+Follow `/etc/fpolicy-av/ENGINE-SETUP.txt`:
+
+1. fill in the fields of `[engine]` and the engine's section in `/etc/fpolicy-av/scanner.conf`;
+2. run `sudo -u fpolicy-av python3 /opt/fpolicy-av/fpolicy_av_linux.py --check` until it ends with "all checks passed";
+3. start the service with `sudo systemctl enable --now fpolicy-av`;
+4. run `--selftest`.
+
+You can also re-run the wizard: it offers your previous answers as defaults.
+
+**Q52. How do I see which engine a scanner uses?**
+
+- **The startup line** in `/var/log/fpolicy-av/fpolicy_av.log` shows `clamd=<socket>` or `engine=<engine>`, with its version.
+- **Each decision** says `via clamav-fdpass`, `via icap`, `via http` or `via plugin:<name>`.
+- **`--check`** has a "scanning engine" section with the connection, the version and the test scans.
+
+---
+
+## 15. References
 
 - TR-4743 *FlexCache in ONTAP*, section "Auditing, FPolicy and antivirus scanning", and Best Practice 7.
 - KB: [On-access scan does not occur when accessing FlexCache volume](https://kb.netapp.com/on-prem/ontap/da/NAS/NAS-KBs/On-access_scan_does_not_occur_when_accessing_FlexCache_volume)
 - [FlexCache auditing and FPolicy](https://docs.netapp.com/us-en/ontap/flexcache/audit-flexcache-volumes-concept.html)
 - [ONTAP antivirus (Vscan) architecture](https://docs.netapp.com/us-en/ontap/antivirus/architecture-concept.html)
 - [ClamAV documentation](https://docs.clamav.net/)
+- [RFC 3507: Internet Content Adaptation Protocol (ICAP)](https://www.rfc-editor.org/rfc/rfc3507)
+- [Trend Vision One File Security Python SDK (visionone-filesecurity)](https://pypi.org/project/visionone-filesecurity/)
